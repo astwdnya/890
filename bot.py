@@ -600,6 +600,12 @@ from otherwebsiteshandler.ninevids_handler import (
     is_ninevids_url, extract_ninevids_qualities,
     download_ninevids_direct, download_ninevids_m3u8, ninevids_sessions,
 )
+# 🆕 DiskWala (RE کامل: temp_info متادیتا + مینی‌اپ api2.diskwala.net با initData کاربر
+#    + AES-GCM _x decrypt + لینک S3 — نیاز به DISKWALA_SESSION برای دانلود کامل)
+from otherwebsiteshandler.diskwala_handler import (
+    is_diskwala_url, extract_diskwala_qualities,
+    download_diskwala_direct, download_diskwala_m3u8, diskwala_sessions,
+)
 # 🆕 PornVov (RE شده: kt_player generate_mp4 → AES decrypt → API عمومی OK.ru → MP4 مستقیم okcdn)
 from otherwebsiteshandler.pornvov_handler import (
     is_pornvov_url, extract_pornvov_qualities,
@@ -20282,6 +20288,12 @@ process_ninevids_request, ninevids_quality_callback, ninevids_cancel_callback = 
     ninevids_sessions, "9Vids",
 )
 
+# 🆕 DiskWala (RE کامل: temp_info → مینی‌اپ api2 → لینک S3 — با DISKWALA_SESSION)
+process_diskwala_request, diskwala_quality_callback, diskwala_cancel_callback = _make_site_handler(
+    "dwl", extract_diskwala_qualities, download_diskwala_direct, download_diskwala_m3u8,
+    diskwala_sessions, "DiskWala",
+)
+
 # 🆕 PornVov (RE: kt_player generate_mp4 → AES-256-CBC/PBKDF2-SHA512 decrypt → API OK.ru → MP4 مستقیم okcdn)
 process_pornvov_request, pornvov_quality_callback, pornvov_cancel_callback = _make_site_handler(
     "pvo", extract_pornvov_qualities, download_pornvov_direct, download_pornvov_m3u8,
@@ -20690,6 +20702,7 @@ NEW_SITE_HANDLERS = [
     (is_hdzog_url, process_hdzog_request, "HDzog"),
     (is_drtuber_url, process_drtuber_request, "DrTuber"),
     (is_ninevids_url, process_ninevids_request, "9Vids"),
+    (is_diskwala_url, process_diskwala_request, "DiskWala"),
     (is_pornvov_url, process_pornvov_request, "PornVov"),
     (is_xfantazy_url, process_xfantazy_request, "Xfantazy"),
     (is_porntop_url, process_porntop_request, "PornTop"),
@@ -24923,6 +24936,9 @@ async def main():
     # 🆕 9Vids
     client.add_event_handler(ninevids_quality_callback, events.CallbackQuery(pattern=r"nvd_q_.+"))
     client.add_event_handler(ninevids_cancel_callback, events.CallbackQuery(pattern=r"nvd_cancel_.+"))
+    # 🆕 DiskWala
+    client.add_event_handler(diskwala_quality_callback, events.CallbackQuery(pattern=r"dwl_q_.+"))
+    client.add_event_handler(diskwala_cancel_callback, events.CallbackQuery(pattern=r"dwl_cancel_.+"))
     client.add_event_handler(porntop_quality_callback, events.CallbackQuery(pattern=r"ptp2_q_.+"))
     client.add_event_handler(porntop_cancel_callback, events.CallbackQuery(pattern=r"ptp2_cancel_.+"))
     # 🆕 PornVov + Xfantazy
