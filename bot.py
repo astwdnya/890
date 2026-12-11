@@ -600,6 +600,12 @@ from otherwebsiteshandler.ninevids_handler import (
     is_ninevids_url, extract_ninevids_qualities,
     download_ninevids_direct, download_ninevids_m3u8, ninevids_sessions,
 )
+# 🆕 DiskWala (RE کامل: temp_info متادیتا + مینی‌اپ api2.diskwala.net با initData کاربر
+#    + AES-GCM _x decrypt + لینک S3 — نیاز به DISKWALA_SESSION برای دانلود کامل)
+from otherwebsiteshandler.diskwala_handler import (
+    is_diskwala_url, extract_diskwala_qualities,
+    download_diskwala_direct, download_diskwala_m3u8, diskwala_sessions,
+)
 # 🆕 PornVov (RE شده: kt_player generate_mp4 → AES decrypt → API عمومی OK.ru → MP4 مستقیم okcdn)
 from otherwebsiteshandler.pornvov_handler import (
     is_pornvov_url, extract_pornvov_qualities,
@@ -950,6 +956,18 @@ dl_queue = DownloadQueue()
 def _fa_digits(n) -> str:
     """عدد لاتین → رقم فارسی (برای نمایش موقعیت صف)."""
     return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def _btn_uid() -> str:
+    """🆕 شناسه‌ی کوتاه و یونیک برای دیتای دکمه‌های inline.
+
+    تلگرام سقف ۶۴ بایت برای callback_data داره. فرمت قدیمی
+    «{chat_id}_{event.id}_{timestamp}» توی گروه‌ها (chat_id منفی و بلند +
+    event.id کوئری حدود ۱۹ رقم) از ۶۴ بایت رد می‌شد →
+    ValueError: Too many bytes for the data → کرش callback → کلیک بعدی
+    «نشست منقضی شده». حالا فقط یه توکن hex کوتاه می‌ذاریم.
+    """
+    return secrets.token_hex(6)
 
 
 async def dlq_take_ticket(event, dl_id: Optional[str], title: str = "",
@@ -3395,7 +3413,7 @@ async def do_download_and_send(
     extra_headers: Optional[dict] = None,
     title: str = "",
 ) -> bool:
-    dl_id = f"dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -3410,7 +3428,7 @@ async def do_download_and_send(
     if dl_error == "HTTP_403":
         if is_direct_file_url(direct_url):
             await safe_edit(status_msg, "🔄 403 — retrying via real browser...")
-            dl_id3 = f"dl_{event.chat_id}_{event.id}_{int(time.time())}_pw2"
+            dl_id3 = f"dl_{_btn_uid()}_pw2"
             active_downloads[dl_id3] = {"paused": False, "cancelled": False}
             filepath, dl_error, final_size = await download_with_playwright(
                 direct_url, status_msg, dl_id3
@@ -3440,7 +3458,7 @@ async def do_download_and_send(
             title = page_title
         direct_url = found_urls[0]
         extra_headers = session_headers
-        dl_id2 = f"dl_{event.chat_id}_{event.id}_{int(time.time())}_r"
+        dl_id2 = f"dl_{_btn_uid()}_r"
         active_downloads[dl_id2] = {"paused": False, "cancelled": False}
         filepath, dl_error, final_size = await download_with_controls(
             direct_url,
@@ -3483,7 +3501,7 @@ async def do_download_and_send(
             if gh_url:
                 gh_line = f"\n☁️ [GitHub DL]({gh_url})"
 
-        ul_id = f"ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"ul_{_btn_uid()}"
         await send_file_with_progress(
             client=event.client,
             chat_id=event.chat_id,
@@ -5984,15 +6002,20 @@ async def generic_url_handler(event):
         ai_sessions.pop(ai_session_id, None)
         return
 
+    # 🆕 جریان اینلاین: event ممکنه خودِ Message باشه نه Event —
+    # روی Message، .message «متنِ» پیامه (str) نه آبجکت پیام →
+    # دسترسی به .photo/.document روی str کرش می‌کرد و دانلود از اینلاین می‌مرد.
+    _msg_obj = event if hasattr(event, "download_media") else getattr(event, "message", None)
+
     # ─── Image OCR: وقتی کاربر عکس می‌فرسته ───
-    if event.message and event.message.photo:
+    if _msg_obj is not None and getattr(_msg_obj, "photo", None):
         # Save the photo and show inline button
         try:
-            photo = event.message.photo
+            photo = _msg_obj.photo
             # Save to temp file
             temp_path = os.path.join(OUTPUT_FOLDER, f"ocr_img_{event.chat_id}_{event.id}.jpg")
-            await event.message.download_media(temp_path)
-            session_id = f"ocr_{event.chat_id}_{event.id}_{int(time.time())}"
+            await _msg_obj.download_media(temp_path)
+            session_id = f"ocr_{_btn_uid()}"
             ocr_sessions[session_id] = {
                 "image_path": temp_path,
                 "chat_id": event.chat_id,
@@ -6022,14 +6045,14 @@ async def generic_url_handler(event):
         return
 
     # ─── Document OCR: وقتی کاربر فایل عکس به‌عنوان document می‌فرسته ───
-    if event.message and event.message.document:
-        doc = event.message.document
+    if _msg_obj is not None and getattr(_msg_obj, "document", None):
+        doc = _msg_obj.document
         # Check if it's an image document
         mime = getattr(doc, "mime_type", "") or ""
         if mime.startswith("image/"):
             try:
                 temp_path = os.path.join(OUTPUT_FOLDER, f"ocr_doc_{event.chat_id}_{event.id}")
-                saved_path = await event.message.download_media(temp_path)
+                saved_path = await _msg_obj.download_media(temp_path)
                 # 🆕 Tele وقتی مسیر پسوند نداره خودش پسوند اصلی (مثلاً .jpg/.png)
                 # اضافه می‌کنه و فایل رو با اون اسم ذخیره می‌کنه — مسیر واقعی رو استفاده کن
                 # (قبلاً نشست با مسیرِ بدون پسوند ذخیره می‌شد → «عکس از سرور پاک شده»)
@@ -6043,7 +6066,7 @@ async def generic_url_handler(event):
                     await event.reply("❌ دانلود فایل تصویر ناموفق بود — دوباره بفرست.")
                     return
                 temp_path = actual_path
-                session_id = f"ocr_{event.chat_id}_{event.id}_{int(time.time())}"
+                session_id = f"ocr_{_btn_uid()}"
                 ocr_sessions[session_id] = {
                     "image_path": temp_path,
                     "chat_id": event.chat_id,
@@ -6074,14 +6097,14 @@ async def generic_url_handler(event):
             return
 
         # ─── PDF دریافت شد → دکمه‌ی ترجمه کامیک ───
-        if mime == "application/pdf" or (event.message.file and (event.message.file.name or "").lower().endswith(".pdf")):
+        if mime == "application/pdf" or (_msg_obj.file and (_msg_obj.file.name or "").lower().endswith(".pdf")):
             try:
-                pdf_name = (event.message.file.name if event.message.file else None) or f"comic_{event.chat_id}_{event.id}.pdf"
+                pdf_name = (_msg_obj.file.name if _msg_obj.file else None) or f"comic_{event.chat_id}_{event.id}.pdf"
                 # اسم امن برای ذخیره (بدون کاراکتر مشکل‌دار)
                 safe_name = re.sub(r'[^\w.()-]', '_', pdf_name)[:120] or "comic.pdf"
                 pdf_path = os.path.join(OUTPUT_FOLDER, f"comictr_{event.chat_id}_{event.id}_{safe_name}")
-                await event.message.download_media(pdf_path)
-                session_id = f"comictr_{event.chat_id}_{event.id}_{int(time.time())}"
+                await _msg_obj.download_media(pdf_path)
+                session_id = f"comictr_{_btn_uid()}"
                 comictr_sessions[session_id] = {
                     "pdf_path": pdf_path,
                     "chat_id": event.chat_id,
@@ -6171,7 +6194,7 @@ async def generic_url_handler(event):
             out_dir = os.path.join(OUTPUT_FOLDER, f"diycraft_{event.chat_id}_{int(time.time())}")
             os.makedirs(out_dir, exist_ok=True)
 
-            dl_id = f"dc_{event.chat_id}_{event.id}_{int(time.time())}"
+            dl_id = f"dc_{_btn_uid()}"
             active_downloads[dl_id] = {"paused": False, "cancelled": False}
             _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
             if _qjob is None:
@@ -7237,7 +7260,7 @@ async def generic_url_handler(event):
     logger.info(
         f"[URL] Direct URL received | chat={event.chat_id} | url={target_url[:120]}"
     )
-    dl_id = f"dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -7252,7 +7275,7 @@ async def generic_url_handler(event):
         if error == "HTTP_403":
             if is_direct_file_url(target_url):
                 await safe_edit(status_msg, "🔄 403 — retrying via real browser...")
-                dl_id2 = f"dl_{event.chat_id}_{event.id}_{int(time.time())}_pw"
+                dl_id2 = f"dl_{_btn_uid()}_pw"
                 active_downloads[dl_id2] = {"paused": False, "cancelled": False}
                 filepath, error, size = await download_with_playwright(
                     target_url, status_msg, dl_id2
@@ -7317,7 +7340,7 @@ async def generic_url_handler(event):
 
             total_parts = len(parts)
             base_name = os.path.basename(filepath)
-            ul_id_all = f"ul_{event.chat_id}_{event.id}_{int(time.time())}"
+            ul_id_all = f"ul_{_btn_uid()}"
 
             # 🆕 پنل تیک‌زدن پارت‌ها — پارت‌هایی که از قبل داری رو ⬜ کن تا آپلود نشن
             ul_parts[ul_id_all] = {
@@ -8259,7 +8282,7 @@ async def video_receive_handler(event):
 
     # اگه فقط github offer قبلی هم لازم بود (وقتی GITHUB_ENABLED بود):
     if GITHUB_ENABLED and file_size <= GITHUB_MAX_MB * 1024 * 1024:
-        pending_id = f"vgh_{event.chat_id}_{event.id}_{int(time.time())}"
+        pending_id = f"vgh_{_btn_uid()}"
         video_github_pending[pending_id] = {
             "chat_id": event.chat_id,
             "message_id": event.id,
@@ -9869,7 +9892,7 @@ async def _run_snapwc_flow(event, url, status_msg):
             await session.close_browser()
             return
 
-        session_id = f"snapwc_{event.chat_id}_{event.id}_{int(time.time())}"
+        session_id = f"snapwc_{_btn_uid()}"
         snapwc_sessions[session_id] = session
         user_state[event.chat_id] = {
             "action": "snapwc_quality",
@@ -10321,7 +10344,7 @@ async def process_xnxx_request(event, url: str, status_msg):
         thumb_task.cancel()
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد. لینک رو چک کن.")
         return
-    session_id = f"xnxx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"xnxx_{_btn_uid()}"
     title_display = title[:60] if title else "ویدیو XNXX"
     text = f"🎬 **{title_display}**\n\n🎚 کیفیت مورد نظر رو انتخاب کن:"
     buttons = []
@@ -10367,7 +10390,7 @@ async def xnxx_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "xnxx_video"
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
-    dl_id = f"xnxx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"xnxx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -10407,7 +10430,7 @@ async def xnxx_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"xnxx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"xnxx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = (
             f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
@@ -10462,7 +10485,7 @@ async def process_pornhub_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد. لینک رو چک کن.")
         return
-    session_id = f"pornhub_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pornhub_{_btn_uid()}"
     title_display = title[:60] if title else "ویدیو PornHub"
     text = f"🎬 **{title_display}**\n\n🎚 کیفیت مورد نظر رو انتخاب کن:"
     buttons = []
@@ -10507,7 +10530,7 @@ async def pornhub_quality_callback(event):
     await event.answer(f"✅ {chosen['label']}", alert=False)
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "pornhub_video"
 
-    dl_id = f"pornhub_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"pornhub_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -10544,7 +10567,7 @@ async def pornhub_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"pornhub_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"pornhub_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -10597,7 +10620,7 @@ async def process_cartoonporn_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد. لینک رو چک کن.")
         return
-    session_id = f"cp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"cp_{_btn_uid()}"
     cartoonporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -10635,7 +10658,7 @@ async def cartoonporn_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"cp_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"cp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"cp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -10676,7 +10699,7 @@ async def cartoonporn_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"cp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"cp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -10737,7 +10760,7 @@ async def process_cartoonprn_request(event, url: str, status_msg):
             + (f"\n🔍 {err}" if err and err != "Invalid URL" else " لینک رو چک کن (باید لینک صفحه‌ی ویدیو باشه)."),
         )
         return
-    session_id = f"cprn_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"cprn_{_btn_uid()}"
     cartoonprn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -10774,7 +10797,7 @@ async def cartoonprn_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"cprn_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"cprn_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"cprn_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -10812,7 +10835,7 @@ async def cartoonprn_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"cprn_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"cprn_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -10873,7 +10896,7 @@ async def process_pornhex_request(event, url: str, status_msg):
             + (f"\n🔍 {err}" if err and err != "Invalid URL" else " لینک رو چک کن (باید لینک صفحه‌ی ویدیو باشه)."),
         )
         return
-    session_id = f"phx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"phx_{_btn_uid()}"
     pornhex_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -10913,7 +10936,7 @@ async def pornhex_quality_callback(event):
         ext = ".mp4"  # بعد از دانلود HLS هم mp4/مخلوط می‌شه — نام خروجی mp4 می‌ذاریم
     filepath = os.path.join(OUTPUT_FOLDER, f"phx_{safe_title}_{int(time.time())}{ext}")
 
-    dl_id = f"phx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"phx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -10961,7 +10984,7 @@ async def pornhex_quality_callback(event):
                     break
         file_size = os.path.getsize(actual) if os.path.exists(actual) else file_size
 
-        ul_id = f"phx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"phx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11093,7 +11116,7 @@ async def process_rule34video_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد. لینک رو چک کن.")
         return
-    session_id = f"r34v_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"r34v_{_btn_uid()}"
     rule34video_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11131,7 +11154,7 @@ async def rule34video_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"r34v_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"r34v_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"r34v_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11172,7 +11195,7 @@ async def rule34video_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"r34v_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"r34v_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11233,7 +11256,7 @@ async def process_xanimu_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"xa_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"xa_{_btn_uid()}"
     xanimu_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11271,7 +11294,7 @@ async def xanimu_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"xa_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"xa_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"xa_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11310,7 +11333,7 @@ async def xanimu_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"xa_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"xa_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11368,7 +11391,7 @@ async def process_porntrex_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"pt_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pt_{_btn_uid()}"
     porntrex_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11406,7 +11429,7 @@ async def porntrex_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"pt_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"pt_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"pt_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11445,7 +11468,7 @@ async def porntrex_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"pt_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"pt_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11503,7 +11526,7 @@ async def process_heavyr_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"hr_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"hr_{_btn_uid()}"
     heavyr_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11541,7 +11564,7 @@ async def heavyr_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"hr_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"hr_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"hr_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11580,7 +11603,7 @@ async def heavyr_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"hr_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"hr_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11638,7 +11661,7 @@ async def process_wonporn_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"wp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"wp_{_btn_uid()}"
     wonporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11676,7 +11699,7 @@ async def wonporn_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"wp_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"wp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"wp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11715,7 +11738,7 @@ async def wonporn_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"wp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"wp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11773,7 +11796,7 @@ async def process_leaksextape_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"ls_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"ls_{_btn_uid()}"
     leaksextape_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11811,7 +11834,7 @@ async def leaksextape_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"ls_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"ls_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"ls_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11850,7 +11873,7 @@ async def leaksextape_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"ls_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"ls_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -11908,7 +11931,7 @@ async def process_xxxpublicpornvideos_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"xp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"xp_{_btn_uid()}"
     xxxpublicpornvideos_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -11946,7 +11969,7 @@ async def xxxpublicpornvideos_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"xp_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"xp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"xp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -11985,7 +12008,7 @@ async def xxxpublicpornvideos_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"xp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"xp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12043,7 +12066,7 @@ async def process_cartoonporncom_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"cc_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"cc_{_btn_uid()}"
     cartoonporncom_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12081,7 +12104,7 @@ async def cartoonporncom_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"cc_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"cc_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"cc_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12120,7 +12143,7 @@ async def cartoonporncom_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"cc_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"cc_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12178,7 +12201,7 @@ async def process_hihentaiporn_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"hh_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"hh_{_btn_uid()}"
     hihentaiporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12216,7 +12239,7 @@ async def hihentaiporn_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"hh_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"hh_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"hh_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12255,7 +12278,7 @@ async def hihentaiporn_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"hh_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"hh_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12313,7 +12336,7 @@ async def process_fetishshrine_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"fs_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"fs_{_btn_uid()}"
     fetishshrine_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12351,7 +12374,7 @@ async def fetishshrine_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"fs_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"fs_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"fs_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12390,7 +12413,7 @@ async def fetishshrine_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"fs_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"fs_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12448,7 +12471,7 @@ async def process_bigfuck_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"bf_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"bf_{_btn_uid()}"
     bigfuck_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12486,7 +12509,7 @@ async def bigfuck_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"bf_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"bf_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"bf_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12525,7 +12548,7 @@ async def bigfuck_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"bf_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"bf_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12583,7 +12606,7 @@ async def process_babestube_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"bb_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"bb_{_btn_uid()}"
     babestube_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12621,7 +12644,7 @@ async def babestube_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"bb_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"bb_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"bb_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12660,7 +12683,7 @@ async def babestube_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"bb_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"bb_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12718,7 +12741,7 @@ async def process_pornwhite_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"pw_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pw_{_btn_uid()}"
     pornwhite_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12756,7 +12779,7 @@ async def pornwhite_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"pw_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"pw_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"pw_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12797,7 +12820,7 @@ async def pornwhite_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"pw_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"pw_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12855,7 +12878,7 @@ async def process_porndroids_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"pd_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pd_{_btn_uid()}"
     porndroids_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -12893,7 +12916,7 @@ async def porndroids_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"pd_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"pd_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"pd_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -12934,7 +12957,7 @@ async def porndroids_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"pd_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"pd_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -12992,7 +13015,7 @@ async def process_hdtube_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"hd_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"hd_{_btn_uid()}"
     hdtube_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13030,7 +13053,7 @@ async def hdtube_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"hd_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"hd_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"hd_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13071,7 +13094,7 @@ async def hdtube_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"hd_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"hd_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13129,7 +13152,7 @@ async def process_sleazyneasy_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"sn_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sn_{_btn_uid()}"
     sleazyneasy_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13167,7 +13190,7 @@ async def sleazyneasy_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"sn_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"sn_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sn_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13208,7 +13231,7 @@ async def sleazyneasy_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"sn_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sn_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13266,7 +13289,7 @@ async def process_shameless_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"sl_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sl_{_btn_uid()}"
     shameless_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13304,7 +13327,7 @@ async def shameless_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"sl_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"sl_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sl_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13345,7 +13368,7 @@ async def shameless_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"sl_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sl_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13403,7 +13426,7 @@ async def process_hqporner_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"hq_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"hq_{_btn_uid()}"
     hqporner_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13441,7 +13464,7 @@ async def hqporner_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"hq_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"hq_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"hq_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13482,7 +13505,7 @@ async def hqporner_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"hq_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"hq_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13540,7 +13563,7 @@ async def process_youjizz_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"yj_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"yj_{_btn_uid()}"
     youjizz_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13578,7 +13601,7 @@ async def youjizz_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"yj_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"yj_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"yj_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13619,7 +13642,7 @@ async def youjizz_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"yj_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"yj_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13677,7 +13700,7 @@ async def process_severeporn_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"sp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sp_{_btn_uid()}"
     severeporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13715,7 +13738,7 @@ async def severeporn_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"sp_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"sp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13756,7 +13779,7 @@ async def severeporn_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"sp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13814,7 +13837,7 @@ async def process_mat6tube_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"m6_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"m6_{_btn_uid()}"
     mat6tube_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13852,7 +13875,7 @@ async def mat6tube_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"m6_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"m6_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"m6_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -13893,7 +13916,7 @@ async def mat6tube_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"m6_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"m6_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -13951,7 +13974,7 @@ async def process_peekvids_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"pv_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pv_{_btn_uid()}"
     peekvids_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -13989,7 +14012,7 @@ async def peekvids_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"pv_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"pv_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"pv_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -14030,7 +14053,7 @@ async def peekvids_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"pv_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"pv_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -14088,7 +14111,7 @@ async def process_paradisehill_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"ph_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"ph_{_btn_uid()}"
     paradisehill_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -14126,7 +14149,7 @@ async def paradisehill_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"ph_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"ph_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"ph_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -14167,7 +14190,7 @@ async def paradisehill_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"ph_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"ph_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -14225,7 +14248,7 @@ async def process_sxyprn_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"sx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sx_{_btn_uid()}"
     sxyprn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -14263,7 +14286,7 @@ async def sxyprn_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"sx_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"sx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -14304,7 +14327,7 @@ async def sxyprn_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"sx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -14359,7 +14382,7 @@ async def process_kick_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد. (لایو آنلاین نیست؟)")
         return
-    session_id = f"kc_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"kc_{_btn_uid()}"
     kick_sessions[session_id] = {
         "url": url,
         "qualities": qualities,
@@ -14396,7 +14419,7 @@ async def kick_quality_callback(event):
     output_dir = os.path.join(OUTPUT_FOLDER, f"kick_{int(time.time())}")
     os.makedirs(output_dir, exist_ok=True)
 
-    dl_id = f"kc_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"kc_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -14510,7 +14533,7 @@ async def process_luxuretv_request(event, url: str, status_msg):
     if not qualities:
         await safe_edit(status_msg, "❌ کیفیتی پیدا نشد.")
         return
-    session_id = f"lx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"lx_{_btn_uid()}"
     luxuretv_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -14548,7 +14571,7 @@ async def luxuretv_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"lx_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"lx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"lx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -14589,7 +14612,7 @@ async def luxuretv_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"lx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"lx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -15240,7 +15263,7 @@ async def _imdb_iran_inline_download(event, user_id, url, quality_label, server_
     """🆕 z23 — دانلود مستقیم از منبع ایرانی انتخاب‌شده در اینلاین (FJ 🇮🇷 / دوستی‌ها / ...)."""
     out_dir = os.path.join(IMDB_OUTPUT_FOLDER, f"iran_inl_{user_id}_{int(time.time())}")
     os.makedirs(out_dir, exist_ok=True)
-    dl_id = f"iran_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"iran_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -15980,7 +16003,7 @@ async def _imdb_download_task(event, user_id: int, with_subtitle: bool, softsub:
     out_dir = os.path.join(IMDB_OUTPUT_FOLDER, f"{user_id}_{int(time.time())}")
     os.makedirs(out_dir, exist_ok=True)
 
-    dl_id = f"imd_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"imd_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -16546,7 +16569,7 @@ async def _iran_download_task(event, user_id, url, quality_label):
     """Download task for iran server (doostihaa)"""
     out_dir = os.path.join(IMDB_OUTPUT_FOLDER, f"iran_{user_id}_{int(time.time())}")
     os.makedirs(out_dir, exist_ok=True)
-    dl_id = f"iran_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"iran_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -17341,7 +17364,7 @@ async def process_comic_request(event, url: str, status_msg, site_key: str):
         site_name = info.get("display_name", "Comic")
 
         # ذخیره state
-        session_id = f"comic_{event.chat_id}_{event.id}_{int(time.time())}"
+        session_id = f"comic_{_btn_uid()}"
         comic_sessions[session_id] = {
             "url": url,
             "info": info,
@@ -17383,7 +17406,7 @@ async def process_comic_request(event, url: str, status_msg, site_key: str):
         site_name = results.get("display_name", "Comic")
 
         # ذخیره state
-        session_id = f"comsearch_{event.chat_id}_{event.id}_{int(time.time())}"
+        session_id = f"comsearch_{_btn_uid()}"
         comic_sessions[session_id] = {
             "comics": comics,
             "site_key": site_key,
@@ -17483,7 +17506,7 @@ async def faceswap_nsfw_init_callback(event):
 
     target_image_path = ocr_state["image_path"]
 
-    fs_session_id = f"fs_{event.chat_id}_{event.id}_{int(time.time())}"
+    fs_session_id = f"fs_{_btn_uid()}"
     faceswap_sessions[fs_session_id] = {
         "target_image_path": target_image_path,
         "chat_id": event.chat_id,
@@ -17523,7 +17546,7 @@ async def faceswap_init_callback(event):
     target_image_path = ocr_state["image_path"]
 
     # ساخت session جدید برای face swap
-    fs_session_id = f"fs_{event.chat_id}_{event.id}_{int(time.time())}"
+    fs_session_id = f"fs_{_btn_uid()}"
     faceswap_sessions[fs_session_id] = {
         "target_image_path": target_image_path,
         "chat_id": event.chat_id,
@@ -19037,7 +19060,7 @@ async def comic_select_callback(event):
         return
 
     # ذخیره state جدید برای این کمیک
-    new_session_id = f"comic_{event.chat_id}_{event.id}_{int(time.time())}"
+    new_session_id = f"comic_{_btn_uid()}"
     comic_sessions[new_session_id] = {
         "url": comic_url,
         "info": info,
@@ -19106,7 +19129,7 @@ async def diycraft_cb_episode(event):
     out_dir = os.path.join(OUTPUT_FOLDER, f"diycraft_{user_id}_{int(time.time())}")
     os.makedirs(out_dir, exist_ok=True)
 
-    dl_id = f"dcep_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"dcep_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -19686,7 +19709,7 @@ async def process_ytdlp_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"ytdlp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"ytdlp_{_btn_uid()}"
     title_display = title[:60] if title else "ویدیو"
     site_name = get_site_name(url).upper()
     text = f"🎬 **{title_display}**\n🌐 {site_name}\n\n🎚 کیفیت مورد نظر رو انتخاب کن:"
@@ -19729,7 +19752,7 @@ async def ytdlp_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "video"
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
-    dl_id = f"ytdlp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"ytdlp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -19765,7 +19788,7 @@ async def ytdlp_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"ytdlp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"ytdlp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = (
             f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
@@ -19838,7 +19861,7 @@ def _make_site_handler(
             err_detail = f" — `{title[:150]}`" if title else ""
             await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
             return
-        session_id = f"{prefix}_{event.chat_id}_{event.id}_{int(time.time())}"
+        session_id = f"{prefix}_{_btn_uid()}"
         title_display = title[:60] if title else f"ویدیو {display_name}"
         text = f"🎬 **{title_display}**\n🌐 {display_name}\n\n🎚 کیفیت مورد نظر رو انتخاب کن:"
         buttons = []
@@ -19904,7 +19927,7 @@ def _make_site_handler(
         filename = f"{safe_title}_{int(time.time())}.mp4"
         filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-        dl_id = f"{prefix}_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+        dl_id = f"{prefix}_dl_{_btn_uid()}"
         active_downloads[dl_id] = {"paused": False, "cancelled": False}
         _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
         if _qjob is None:
@@ -19944,7 +19967,7 @@ def _make_site_handler(
                 err_msg = error or "Unknown error"
                 await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
                 return
-            ul_id = f"{prefix}_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+            ul_id = f"{prefix}_ul_{_btn_uid()}"
             await safe_edit(status_msg, "📤 **در حال آپلود...**")
             caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
             await send_file_with_progress(
@@ -20230,7 +20253,7 @@ async def process_pornzog_request(event, url: str, status_msg):
         except Exception as e:
             logger.warning("Failed to send debug msg: %s", e)
         return
-    session_id = f"pz_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pz_{_btn_uid()}"
     pornzog_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -20319,6 +20342,12 @@ process_drtuber_request, drtuber_quality_callback, drtuber_cancel_callback = _ma
 process_ninevids_request, ninevids_quality_callback, ninevids_cancel_callback = _make_site_handler(
     "nvd", extract_ninevids_qualities, download_ninevids_direct, download_ninevids_m3u8,
     ninevids_sessions, "9Vids",
+)
+
+# 🆕 DiskWala (RE کامل: temp_info → مینی‌اپ api2 → لینک S3 — با DISKWALA_SESSION)
+process_diskwala_request, diskwala_quality_callback, diskwala_cancel_callback = _make_site_handler(
+    "dwl", extract_diskwala_qualities, download_diskwala_direct, download_diskwala_m3u8,
+    diskwala_sessions, "DiskWala",
 )
 
 # 🆕 PornVov (RE: kt_player generate_mp4 → AES-256-CBC/PBKDF2-SHA512 decrypt → API OK.ru → MP4 مستقیم okcdn)
@@ -20423,7 +20452,7 @@ async def process_fotonovelas_request(event, url: str, status_msg):
     images = info["images"]
     lang_fa = "🇬🇧 انگلیسی" if info.get("language") == "english" else "🇪🇸 اسپانیایی"
 
-    session_id = f"foto_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"foto_{_btn_uid()}"
     fotonovelas_sessions[session_id] = {
         "url": url,
         "info": info,
@@ -20729,6 +20758,7 @@ NEW_SITE_HANDLERS = [
     (is_hdzog_url, process_hdzog_request, "HDzog"),
     (is_drtuber_url, process_drtuber_request, "DrTuber"),
     (is_ninevids_url, process_ninevids_request, "9Vids"),
+    (is_diskwala_url, process_diskwala_request, "DiskWala"),
     (is_pornvov_url, process_pornvov_request, "PornVov"),
     (is_xfantazy_url, process_xfantazy_request, "Xfantazy"),
     (is_porntop_url, process_porntop_request, "PornTop"),
@@ -20762,7 +20792,7 @@ async def process_xxxbp_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"xb_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"xb_{_btn_uid()}"
     xxxbp_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -20801,7 +20831,7 @@ async def xxxbp_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"xb_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"xb_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -20841,7 +20871,7 @@ async def xxxbp_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"xb_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"xb_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -20897,7 +20927,7 @@ async def process_sexxxx_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"sxx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sxx_{_btn_uid()}"
     sexxxx_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -20936,7 +20966,7 @@ async def sexxxx_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"sx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -20976,7 +21006,7 @@ async def sexxxx_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"sx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21032,7 +21062,7 @@ async def process_elliniko_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"el_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"el_{_btn_uid()}"
     elliniko_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21071,7 +21101,7 @@ async def elliniko_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"el_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"el_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21111,7 +21141,7 @@ async def elliniko_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"el_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"el_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21167,7 +21197,7 @@ async def process_rapelust_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"rp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"rp_{_btn_uid()}"
     rapelust_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21206,7 +21236,7 @@ async def rapelust_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"rp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"rp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21246,7 +21276,7 @@ async def rapelust_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"rp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"rp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21302,7 +21332,7 @@ async def process_rapeinass_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"ra_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"ra_{_btn_uid()}"
     rapeinass_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21341,7 +21371,7 @@ async def rapeinass_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"ra_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"ra_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21381,7 +21411,7 @@ async def rapeinass_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"ra_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"ra_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21437,7 +21467,7 @@ async def process_forcedlove_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"fl_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"fl_{_btn_uid()}"
     forcedlove_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21476,7 +21506,7 @@ async def forcedlove_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"fl_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"fl_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21516,7 +21546,7 @@ async def forcedlove_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"fl_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"fl_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21572,7 +21602,7 @@ async def process_rapedws_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"rd_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"rd_{_btn_uid()}"
     rapedws_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21611,7 +21641,7 @@ async def rapedws_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"rd_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"rd_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21651,7 +21681,7 @@ async def rapedws_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"rd_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"rd_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21707,7 +21737,7 @@ async def process_sextvx_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"st_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"st_{_btn_uid()}"
     sextvx_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21746,7 +21776,7 @@ async def sextvx_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"st_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"st_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21786,7 +21816,7 @@ async def sextvx_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"st_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"st_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21842,7 +21872,7 @@ async def process_porndos_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"pn_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"pn_{_btn_uid()}"
     porndos_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -21881,7 +21911,7 @@ async def porndos_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"pn_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"pn_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -21921,7 +21951,7 @@ async def porndos_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"pn_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"pn_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -21977,7 +22007,7 @@ async def process_shahvani_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"sh_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sh_{_btn_uid()}"
     shahvani_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22016,7 +22046,7 @@ async def shahvani_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"sh_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sh_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22056,7 +22086,7 @@ async def shahvani_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"sh_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sh_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22112,7 +22142,7 @@ async def process_deviants_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"dv_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"dv_{_btn_uid()}"
     deviants_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22151,7 +22181,7 @@ async def deviants_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"dv_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"dv_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22191,7 +22221,7 @@ async def deviants_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"dv_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"dv_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22247,7 +22277,7 @@ async def process_xxxvids_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"xx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"xx_{_btn_uid()}"
     xxxvids_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22286,7 +22316,7 @@ async def xxxvids_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"xx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"xx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22326,7 +22356,7 @@ async def xxxvids_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"xx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"xx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22382,7 +22412,7 @@ async def process_mutterfickt_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"mf_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"mf_{_btn_uid()}"
     mutterfickt_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22421,7 +22451,7 @@ async def mutterfickt_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"mf_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"mf_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22461,7 +22491,7 @@ async def mutterfickt_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"mf_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"mf_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22517,7 +22547,7 @@ async def process_rulexporn_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"rx_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"rx_{_btn_uid()}"
     rulexporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22556,7 +22586,7 @@ async def rulexporn_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"rx_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"rx_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22596,7 +22626,7 @@ async def rulexporn_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"rx_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"rx_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22652,7 +22682,7 @@ async def process_robbyporn_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"rb_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"rb_{_btn_uid()}"
     robbyporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22691,7 +22721,7 @@ async def robbyporn_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"rb_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"rb_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22731,7 +22761,7 @@ async def robbyporn_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"rb_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"rb_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22787,7 +22817,7 @@ async def process_bgxmonster_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"bg_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"bg_{_btn_uid()}"
     bgxmonster_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22826,7 +22856,7 @@ async def bgxmonster_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"bg_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"bg_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -22866,7 +22896,7 @@ async def bgxmonster_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"bg_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"bg_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -22922,7 +22952,7 @@ async def process_jebacina_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"jb_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"jb_{_btn_uid()}"
     jebacina_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -22961,7 +22991,7 @@ async def jebacina_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"jb_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"jb_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23001,7 +23031,7 @@ async def jebacina_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"jb_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"jb_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -23066,7 +23096,7 @@ async def process_ersties_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"es_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"es_{_btn_uid()}"
     ersties_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -23102,7 +23132,7 @@ async def ersties_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "ersties_video"
     filepath = os.path.join(OUTPUT_FOLDER, f"es_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"es_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"es_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23142,7 +23172,7 @@ async def ersties_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"es_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"es_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -23205,7 +23235,7 @@ async def process_whoreshub_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"wh_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"wh_{_btn_uid()}"
     title_display = title[:60] if title else "ویدیو WhoresHub"
     text = f"🎬 **{title_display}**\n🌐 WhoresHub\n\n🎚 کیفیت مورد نظر رو انتخاب کن:"
     buttons = []
@@ -23252,7 +23282,7 @@ async def whoreshub_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "whoreshub_video"
     filepath = os.path.join(OUTPUT_FOLDER, f"wh_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"wh_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"wh_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23293,7 +23323,7 @@ async def whoreshub_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"wh_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"wh_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -23358,7 +23388,7 @@ async def process_reddit_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"red_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"red_{_btn_uid()}"
     reddit_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -23396,7 +23426,7 @@ async def reddit_quality_callback(event):
 
     filepath = os.path.join(OUTPUT_FOLDER, f"red_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"red_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"red_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23438,7 +23468,7 @@ async def reddit_quality_callback(event):
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
 
-        ul_id = f"red_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"red_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(file_size)}"
         await send_file_with_progress(
@@ -23499,7 +23529,7 @@ async def process_xfetish_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"xf_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"xf_{_btn_uid()}"
     xfetish_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -23535,7 +23565,7 @@ async def xfetish_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "xfetish_video"
     filepath = os.path.join(OUTPUT_FOLDER, f"xf_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"xf_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"xf_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23575,7 +23605,7 @@ async def xfetish_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"xf_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"xf_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -23635,7 +23665,7 @@ async def process_erome_request(event, url: str, status_msg):
     if not media.get("has_videos") and not media.get("has_photos"):
         await safe_edit(status_msg, "❌ ویدیو یا عکسی در این آلبوم پیدا نشد")
         return
-    session_id = f"er_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"er_{_btn_uid()}"
     erome_sessions[session_id] = {
         "media": media,
         "chat_id": event.chat_id,
@@ -23677,7 +23707,7 @@ async def erome_pick_callback(event):
     out_dir = os.path.join(OUTPUT_FOLDER, f"erome_{safe_title}_{int(time.time())}")
     os.makedirs(out_dir, exist_ok=True)
 
-    dl_id = f"er_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"er_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23812,7 +23842,7 @@ async def process_beeg_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"bee_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"bee_{_btn_uid()}"
     beeg_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -23848,7 +23878,7 @@ async def beeg_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "beeg_video"
     filepath = os.path.join(OUTPUT_FOLDER, f"bee_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"bee_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"bee_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -23888,7 +23918,7 @@ async def beeg_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"bee_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"bee_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -23946,7 +23976,7 @@ async def process_spankbang_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"sb_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"sb_{_btn_uid()}"
     spankbang_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -23982,7 +24012,7 @@ async def spankbang_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "spankbang_video"
     filepath = os.path.join(OUTPUT_FOLDER, f"sb_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"sb_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"sb_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -24022,7 +24052,7 @@ async def spankbang_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"sb_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"sb_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -24080,7 +24110,7 @@ async def process_ixxx_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"ix_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"ix_{_btn_uid()}"
     ixxx_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -24116,7 +24146,7 @@ async def ixxx_quality_callback(event):
     safe_title = re.sub(r"[^\w\s\-]", "", title)[:60].strip() or "ixxx_video"
     filepath = os.path.join(OUTPUT_FOLDER, f"ix_{safe_title}_{int(time.time())}.mp4")
 
-    dl_id = f"ix_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"ix_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -24156,7 +24186,7 @@ async def ixxx_quality_callback(event):
             err_msg = error or "Unknown error"
             await safe_edit(status_msg, f"❌ دانلود ناموفق: `{err_msg}`")
             return
-        ul_id = f"ix_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"ix_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
         await send_file_with_progress(
@@ -24208,7 +24238,7 @@ async def process_youporn_request(event, url: str, status_msg):
         err_detail = f" — `{title[:150]}`" if title else ""
         await safe_edit(status_msg, f"❌ کیفیتی پیدا نشد{err_detail}")
         return
-    session_id = f"yp_{event.chat_id}_{event.id}_{int(time.time())}"
+    session_id = f"yp_{_btn_uid()}"
     youporn_sessions[session_id] = {
         "url": url,
         "title": title,
@@ -24245,7 +24275,7 @@ async def youporn_quality_callback(event):
     filename = f"{safe_title}_{int(time.time())}.mp4"
     filepath = os.path.join(OUTPUT_FOLDER, filename)
 
-    dl_id = f"yp_dl_{event.chat_id}_{event.id}_{int(time.time())}"
+    dl_id = f"yp_dl_{_btn_uid()}"
     active_downloads[dl_id] = {"paused": False, "cancelled": False}
     _qjob = await dlq_take_ticket(event, dl_id, str(locals().get('title') or ''))
     if _qjob is None:
@@ -24283,7 +24313,7 @@ async def youporn_quality_callback(event):
                 status_msg, f"❌ دانلود ناموفق: `{error or 'Unknown error'}`"
             )
             return
-        ul_id = f"yp_ul_{event.chat_id}_{event.id}_{int(time.time())}"
+        ul_id = f"yp_ul_{_btn_uid()}"
         await safe_edit(status_msg, "📤 **در حال آپلود...**")
         caption = (
             f"🎬 **{title[:80]}**\n🎚 {chosen['label']}\n📦 {human_readable_size(size)}"
@@ -24962,6 +24992,9 @@ async def main():
     # 🆕 9Vids
     client.add_event_handler(ninevids_quality_callback, events.CallbackQuery(pattern=r"nvd_q_.+"))
     client.add_event_handler(ninevids_cancel_callback, events.CallbackQuery(pattern=r"nvd_cancel_.+"))
+    # 🆕 DiskWala
+    client.add_event_handler(diskwala_quality_callback, events.CallbackQuery(pattern=r"dwl_q_.+"))
+    client.add_event_handler(diskwala_cancel_callback, events.CallbackQuery(pattern=r"dwl_cancel_.+"))
     client.add_event_handler(porntop_quality_callback, events.CallbackQuery(pattern=r"ptp2_q_.+"))
     client.add_event_handler(porntop_cancel_callback, events.CallbackQuery(pattern=r"ptp2_cancel_.+"))
     # 🆕 PornVov + Xfantazy
