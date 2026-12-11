@@ -88,6 +88,15 @@ MINIAPP_BOT_USERNAME = os.environ.get("DISKWALA_BOT_USERNAME", "sky577bot")
 MINIAPP_SHORT_NAME = os.environ.get("DISKWALA_APP_SHORT_NAME", "open")
 MINIAPP_BOT_ID_HEADER = os.environ.get("DISKWALA_BOT_ID", "diskwala")
 
+# 🆕 بک‌اند‌های عمومی resolver (سرویس‌های ثالث که AppiCrypt را دور می‌زنند)
+# هر کدام ممکن است بالا/پایین باشند؛ زنجیره‌ای امتحان می‌شوند:
+_DVD_RESOLVE_URL = os.environ.get(
+    "DISKWALA_DVD_RESOLVE_URL", "https://diskwala-videodownloader.com/api/resolve"
+)
+_DISKWAALA_WREQUEST_URL = os.environ.get(
+    "DISKWALA_WREQUEST_URL", "https://miniapp.diskwaala.com/api/wrequest"
+)
+
 # کلید AES-256-GCM پاسخ‌های رمز mینی‌اپ (از باندل JS استخراج شد)
 _DISKWALA_AES_KEY_HEX = os.environ.get(
     "DISKWALA_AES_KEY_HEX",
@@ -353,6 +362,119 @@ async def resolve_via_miniapp(share_url: str) -> dict:
         raise TimeoutError("poll timeout (120s)")
 
 
+# ─── 🆕 Step 2.5: public resolver backends (بدون auth) ──────
+
+
+def _extract_dl_url(obj: dict) -> Optional[str]:
+    """اولین URL دانلود معتبر از پاسخ بک‌اند‌های ثالث."""
+    if not isinstance(obj, dict):
+        return None
+    for k in ("download_url", "downloadUrl", "stream_url", "streamUrl", "url", "dlink", "link"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.startswith(("http://", "https://")):
+            return v
+    # تو در تو (مثلاً data / fileInfo)
+    for v in obj.values():
+        if isinstance(v, dict):
+            found = _extract_dl_url(v)
+            if found:
+                return found
+    return None
+
+
+async def _resolve_via_dvd(url: str) -> Optional[dict]:
+    """بک‌اند diskwala-videodownloader.com — POST /api/resolve."""
+    import aiohttp
+
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.post(
+                _DVD_RESOLVE_URL,
+                json={"url": url},
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": "https://diskwala-videodownloader.com",
+                    "Referer": "https://diskwala-videodownloader.com/",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                },
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as r:
+                if r.status != 200:
+                    logger.debug("[DiskWala] dvd backend HTTP %s", r.status)
+                    return None
+                data = await r.json(content_type=None)
+        if isinstance(data, dict):
+            durl = _extract_dl_url(data)
+            if durl:
+                return {
+                    "url": durl,
+                    "name": (data.get("title") or "").strip(),
+                    "size": int(data.get("size") or 0),
+                }
+    except Exception as e:
+        logger.debug("[DiskWala] dvd backend error: %s", e)
+    return None
+
+
+async def _resolve_via_diskwaala_miniapp(url: str) -> Optional[dict]:
+    """بک‌اند miniapp.diskwaala.com (پل Telegram-side) — poll تا completed."""
+    import aiohttp
+
+    try:
+        async with aiohttp.ClientSession() as sess:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                async with sess.post(
+                    _DISKWAALA_WREQUEST_URL,
+                    json={"url": url},
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "Origin": "https://diskwaala.com",
+                        "Referer": "https://diskwaala.com/video-player",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                    },
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as r:
+                    if r.status != 200:
+                        logger.debug("[DiskWala] diskwaala backend HTTP %s", r.status)
+                        return None
+                    data = await r.json(content_type=None)
+                if not isinstance(data, dict):
+                    return None
+                st = str(data.get("status") or "").lower()
+                if st == "processing":
+                    await asyncio.sleep(2.0)
+                    continue
+                if st == "completed" or data.get("data"):
+                    payload = data.get("data") or {}
+                    durl = _extract_dl_url(payload)
+                    if durl:
+                        return {
+                            "url": durl,
+                            "name": (payload.get("name") or payload.get("title") or "").strip(),
+                            "size": int(payload.get("size") or 0),
+                        }
+                return None
+    except Exception as e:
+        logger.debug("[DiskWala] diskwaala backend error: %s", e)
+    return None
+
+
+async def _resolve_via_public_backends(url: str) -> Optional[dict]:
+    """زنجیره بک‌اند‌های عمومی — اولین URL معتبر را برمی‌گرداند."""
+    for fn in (_resolve_via_dvd, _resolve_via_diskwaala_miniapp):
+        try:
+            result = await fn(url)
+        except Exception as e:
+            logger.debug("[DiskWala] backend %s crashed: %s", fn.__name__, e)
+            result = None
+        if result and result.get("url"):
+            logger.info("[DiskWala] resolved via %s", fn.__name__)
+            return result
+    return None
+
+
 # ─── Step 4: quality extraction (interface for bot.py) ──────
 
 
@@ -390,7 +512,24 @@ async def extract_diskwala_qualities(url: str) -> Tuple[List[dict], str]:
     else:
         logger.warning("[DiskWala] temp_info failed: %s", err)
 
-    # ۲) مسیر کامل مینی‌اپ — فقط با user session
+    # ۲) بک‌اند‌های عمومی (بدون auth) — سریع‌ترین مسیر
+    pub = await _resolve_via_public_backends(url)
+    if pub and pub.get("url"):
+        durl = pub["url"]
+        if not _host_allowed_for_download(durl):
+            logger.warning("[DiskWala] unexpected host: %s", (urlparse(durl).hostname or ""))
+        name = pub.get("name") or title
+        psize = int(pub.get("size") or 0) or size
+        qualities: List[dict] = [{
+            "label": f"📡 Original ({_human_size(psize)})" if psize else "📡 Original",
+            "url": durl,
+            "method": "direct",
+            "headers": {"Referer": "https://www.diskwala.com/"},
+        }]
+        _SHARE_BY_DL[durl.split("?", 1)[0]] = url
+        return qualities, (name[:80] or title)
+
+    # ۳) مسیر کامل مینی‌اپ — فقط با user session
     if _USER_SESSION and _USER_APP_ID and _USER_API_HASH:
         try:
             file_obj = await resolve_via_miniapp(url)
@@ -424,12 +563,11 @@ async def extract_diskwala_qualities(url: str) -> Tuple[List[dict], str]:
             logger.warning("[DiskWala] miniapp resolve failed: %s", e)
             return [], f"resolve failed: {e}"
 
-    # ۳) بدون session — پیام راهنما
+    # ۴) بدون session و بدون بک‌اند زنده — پیام راهنمای صادقانه (≤150 کاراکتر)
     size_txt = f" ({_human_size(size)})" if size else ""
     return [], (
-        f"{title}{size_txt} پیدا شد ولی دانلودش نیاز به تنظیم یک‌بارِ "
-        f"Session اکانت کاربر تلگرام دارد (DISKWALA_SESSION). "
-        f"جزئیات: پیام به ادمین."
+        f"{title}{size_txt} هست ولی DiskWala دانلود رو فقط از اپ رسمی‌ش "
+        f"(با احراز device) میده؛ لینک رو به @DiskwaalaDownloaderBot هم بد"
     )
 
 
