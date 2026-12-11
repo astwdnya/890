@@ -1408,6 +1408,45 @@ def start_keep_alive():
         daemon=True,
     ).start()
 
+    # ── 🆕 Render anti-sleep: self-ping هر ۵ دقیقه ──
+    # پلن رایگان Render بعد از ~15 دقیقه بدون ترافیک ورودی، instance رو
+    # spin-down می‌کنه ("Your free instance will spin down with inactivity").
+    # راه‌حل: خودِ سرویس هر ۵ دقیقه به URL عمومی خودش GET میزنه تا idle
+    # timer ریست بشه و ربات همیشه بیدار بمونه. URL از RENDER_EXTERNAL_URL
+    # (Render خودش ست می‌کنه) یا SELF_PING_URL / PUBLIC_BASE_URL خونده میشه.
+    def _self_ping():
+        import urllib.request as _ur
+        import time as _t
+        url = (
+            os.environ.get("RENDER_EXTERNAL_URL")
+            or os.environ.get("SELF_PING_URL")
+            or os.environ.get("PUBLIC_BASE_URL")
+            or ""
+        ).strip()
+        if not url:
+            print("[KeepAlive] self-ping disabled: RENDER_EXTERNAL_URL / SELF_PING_URL not set (local run)")
+            return
+        if not url.startswith("http"):
+            url = "https://" + url
+        try:
+            interval = int(os.environ.get("SELF_PING_INTERVAL", "300"))
+        except Exception:
+            interval = 300
+        interval = max(60, interval)  # زیر ۱ دقیقه نزن
+        print(f"[KeepAlive] 🔄 anti-sleep self-ping → {url} every {interval}s")
+        _t.sleep(20)  # صبر برای بالا اومدن Flask
+        n = 0
+        while True:
+            n += 1
+            try:
+                req = _ur.Request(url, headers={"User-Agent": "bot-keepalive/1.0"})
+                with _ur.urlopen(req, timeout=15) as _r:
+                    print(f"[KeepAlive] ping #{n} → HTTP {getattr(_r, 'status', 200)}")
+            except Exception as e:
+                print(f"[KeepAlive] ping #{n} failed: {e}")
+            _t.sleep(interval)
+    Thread(target=_self_ping, daemon=True).start()
+
 
 # ====================== UTILITIES ======================
 def human_readable_size(num_bytes: int) -> str:
