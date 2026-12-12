@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 from aiohttp import ClientTimeout
+from urllib.parse import urljoin
 
 from otherwebsiteshandler.video_thumb import pick_best_thumb_url
 
@@ -75,6 +76,155 @@ def get_site_name(url: str) -> str:
     return "video"
 
 
+# ══════════════ 🆕 XHamster RE extractor (2026-12) ══════════════
+# xhamster آدرس‌های پخش رو با hex/base64 مبهم‌سازی کرده و yt-dlp فعلی
+# (حتی 2026.12.06) نمی‌تونه decipher کنه ("No video formats found").
+# ولی خود صفحه‌ی HTML لینک master m3u8 رو مستقیم به‌صورت
+# <link rel="preload" href="https://video-nss-*.xhcdn.com/...m3u8">
+# داره — پس بدون هیچ decipher ای مستقیم از HTML بیرونش می‌کشیم.
+XH_MASTER_RE = re.compile(r'https://video-nss[^"\'\s<>]+?\.m3u8', re.IGNORECASE)
+
+
+async def _xh_fetch(url: str) -> str:
+    """Fetch a page/manifest with browser-like headers."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://xhamster.com/",
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    timeout = ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as s:
+        async with s.get(url, ssl=False) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            return await r.text(errors="replace")
+
+
+async def _xh_resolve_master_async(url: str) -> Optional[str]:
+    """Find the master m3u8 (with _TPL_ placeholder) inside the page HTML."""
+    html = await _xh_fetch(url)
+    matches = XH_MASTER_RE.findall(html)
+    if not matches:
+        return None
+    tpl = [u for u in matches if "_TPL_" in u]
+    return tpl[0] if tpl else matches[0]
+
+
+def _xh_parse_master(master_text: str, master_url: str) -> List[dict]:
+    """Parse HLS master playlist -> [{'height', 'width', 'url'}]"""
+    variants = []
+    lines = master_text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if line.startswith("#EXT-X-STREAM-INF"):
+            res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+            j = i + 1
+            while j < len(lines) and lines[j].strip().startswith("#"):
+                j += 1
+            if j < len(lines) and res_m:
+                w, h = int(res_m.group(1)), int(res_m.group(2))
+                vurl = urljoin(master_url, lines[j].strip())
+                variants.append({"width": w, "height": h, "url": vurl})
+        i += 1
+    return variants
+
+
+async def _extract_xhamster_hls(url: str) -> Tuple[List[dict], str, "Optional[str]"]:
+    """Extract qualities directly from the page's embedded master m3u8."""
+    html = await _xh_fetch(url)
+    matches = XH_MASTER_RE.findall(html)
+    if not matches:
+        return [], "no m3u8 preload link in page", None
+    tpl = [u for u in matches if "_TPL_" in u]
+    master_url = tpl[0] if tpl else matches[0]
+    master_text = await _xh_fetch(master_url)
+    variants = _xh_parse_master(master_text, master_url)
+    if not variants:
+        return [], "master playlist has no variants", None
+
+    title = ""
+    tm = re.search(r'<meta property="og:title" content="([^"]*)"', html)
+    if tm:
+        title = tm.group(1)
+    if not title:
+        tm = re.search(r"<title>([^<]*)</title>", html)
+        title = tm.group(1) if tm else ""
+    import html as _html_mod
+    title = re.sub(r"\s*\|\s*xHamster.*$", "", title, flags=re.IGNORECASE).strip()
+    title = _html_mod.unescape(title)
+
+    thumb = None
+    tm = re.search(r'<meta property="og:image" content="([^"]*)"', html)
+    if tm:
+        thumb = tm.group(1)
+
+    variants.sort(key=lambda v: v["height"], reverse=True)
+    qualities = []
+    for v in variants:
+        qualities.append(
+            {
+                "label": f"🎥 {v['height']}p",
+                "format_id": f"xh_{v['height']}",
+                "method": "ytdlp",
+                "ext": "mp4",
+                "height": v["height"],
+            }
+        )
+    return qualities, title, thumb
+
+
+async def _xh_pick_variant(url: str, height: int) -> Optional[str]:
+    """Re-resolve master (fresh signature) and pick the variant closest to height."""
+    master_url = await _xh_resolve_master_async(url)
+    if not master_url:
+        return None
+    master_text = await _xh_fetch(master_url)
+    variants = _xh_parse_master(master_text, master_url)
+    if not variants:
+        return None
+    if height:
+        variants.sort(key=lambda v: abs(v["height"] - height))
+    else:
+        variants.sort(key=lambda v: v["height"], reverse=True)
+    return variants[0]["url"]
+
+
+async def _download_xhamster_hls(
+    url: str, filepath: str, progress_cb, height: int
+) -> Tuple[bool, str, int]:
+    """Download the chosen xh variant m3u8 with yt-dlp native HLS."""
+    await progress_cb("📥 **در حال دانلود با yt-dlp (32x Multi-Segment)...**")
+    try:
+        variant_url = await _xh_pick_variant(url, height)
+        if not variant_url:
+            return False, "xhamster m3u8 resolve failed", 0
+        cmd = [
+            "yt-dlp",
+            "--no-warnings",
+            "--quiet",
+            "--progress",
+            "--newline",
+            "-N",
+            "32",
+            "--concurrent-fragments",
+            "32",
+            "-f",
+            "best",
+            "--add-header",
+            f"User-Agent:{USER_AGENT}",
+            "--add-header",
+            "Referer:https://xhamster.com/",
+            "-o",
+            filepath,
+            variant_url,
+        ]
+        return await _run_ytdlp_process(cmd, filepath, progress_cb)
+    except Exception as e:
+        return False, str(e)[:150], 0
+
+
 async def extract_qualities_ytdlp(url: str) -> Tuple[List[dict], str, "Optional[str]"]:
     """
     Extract available qualities using yt-dlp --dump-json.
@@ -83,6 +233,14 @@ async def extract_qualities_ytdlp(url: str) -> Tuple[List[dict], str, "Optional[
         qualities: list of dict with keys: label, format_id, method, ext, height
         title: video title
     """
+    # 🆕 XHamster: اول مسیر RE مستقیم (master m3u8 از HTML)، بعد fallback به yt-dlp
+    if is_xhamster_url(url):
+        try:
+            q, t, th = await _extract_xhamster_hls(url)
+            if q:
+                return q, t, th
+        except Exception as e:
+            logger.warning(f"XHamster HLS extraction failed, falling back to yt-dlp: {e}")
     try:
         process = await asyncio.create_subprocess_exec(
             "yt-dlp",
@@ -227,6 +385,55 @@ def _parse_ytdlp_progress_msg(text: str) -> str:
     return f"📥 **Downloading (via yt-dlp ⚡ 32x)...**\n`[{bar}]`{line2_str}{line3_str}"
 
 
+async def _run_ytdlp_process(cmd, filepath: str, progress_cb) -> Tuple[bool, str, int]:
+    """Run a yt-dlp subprocess, stream progress, validate output file."""
+    process = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    last_update = 0.0
+    while True:
+        line = await process.stdout.readline()
+        if not line:
+            break
+        text = line.decode(errors="replace").strip()
+        now = time.time()
+        if now - last_update >= 2.0 and text:
+            last_update = now
+            parsed = _parse_ytdlp_progress_msg(text)
+            if parsed:
+                await progress_cb(parsed)
+            else:
+                await progress_cb(f"📥 **Downloading (via yt-dlp ⚡ 32x)...**\n`{text[:80]}`")
+
+    remaining_stderr = await process.stderr.read()
+    stderr_text = remaining_stderr.decode(errors="replace")
+
+    await process.wait()
+    if process.returncode != 0:
+        return False, stderr_text[:300], 0
+
+    if not os.path.exists(filepath):
+        for ext in [".mp4", ".mkv", ".webm"]:
+            alt = (
+                filepath.replace(".mp4", ext)
+                if ".mp4" in filepath
+                else filepath + ext
+            )
+            if os.path.exists(alt):
+                os.rename(alt, filepath)
+                break
+
+    if not os.path.exists(filepath):
+        return False, "Output file not found", 0
+
+    size = os.path.getsize(filepath)
+    if size < 1024:
+        return False, f"File too small ({size}B)", 0
+    return True, "", size
+
+
 async def download_with_ytdlp(
     url: str,
     format_id: str,
@@ -242,6 +449,9 @@ async def download_with_ytdlp(
     وجود نداره مچ نمی‌شه و عبارت کامل به /best (بالاترین کیفیت) برمی‌گرده —
     همون باگی که باعث می‌شد فارغ از انتخاب کاربر، بالاترین کیفیت دانلود بشه.
     """
+    # 🆕 XHamster: دانلود مستقیم variant m3u8 (سیگنچر فِرش موقع دانلود)
+    if is_xhamster_url(url) and (format_id or "").startswith("xh_"):
+        return await _download_xhamster_hls(url, filepath, progress_cb, height)
     await progress_cb("📥 **در حال دانلود با yt-dlp (32x Multi-Segment)...**")
     try:
         if height:
