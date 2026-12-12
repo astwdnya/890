@@ -83,6 +83,21 @@ def get_site_name(url: str) -> str:
 # <link rel="preload" href="https://video-nss-*.xhcdn.com/...m3u8">
 # داره — پس بدون هیچ decipher ای مستقیم از HTML بیرونش می‌کشیم.
 XH_MASTER_RE = re.compile(r'https://video-nss[^"\'\s<>]+?\.m3u8', re.IGNORECASE)
+# پترن عمومی‌تر: هر m3u8 دیگه‌ای روی CDN های xh (اگه هاست عوض شد)
+XH_MASTER_FALLBACK_RE = re.compile(r'https://[^"\'\s<>]*xhcdn[^"\'\s<>]*\.m3u8', re.IGNORECASE)
+
+
+def _xh_pick_master(matches):
+    """از بین matchهای HTML: ترجیح با _TPL_، بعد video-nss، بعد هر m3u8 دیگه."""
+    if not matches:
+        return None
+    tpl = [u for u in matches if "_TPL_" in u]
+    if tpl:
+        return tpl[0]
+    nss = [u for u in matches if "video-nss" in u]
+    if nss:
+        return nss[0]
+    return matches[0]
 
 
 async def _xh_fetch(url: str) -> str:
@@ -104,11 +119,8 @@ async def _xh_fetch(url: str) -> str:
 async def _xh_resolve_master_async(url: str) -> Optional[str]:
     """Find the master m3u8 (with _TPL_ placeholder) inside the page HTML."""
     html = await _xh_fetch(url)
-    matches = XH_MASTER_RE.findall(html)
-    if not matches:
-        return None
-    tpl = [u for u in matches if "_TPL_" in u]
-    return tpl[0] if tpl else matches[0]
+    matches = XH_MASTER_RE.findall(html) or XH_MASTER_FALLBACK_RE.findall(html)
+    return _xh_pick_master(matches)
 
 
 def _xh_parse_master(master_text: str, master_url: str) -> List[dict]:
@@ -134,11 +146,10 @@ def _xh_parse_master(master_text: str, master_url: str) -> List[dict]:
 async def _extract_xhamster_hls(url: str) -> Tuple[List[dict], str, "Optional[str]"]:
     """Extract qualities directly from the page's embedded master m3u8."""
     html = await _xh_fetch(url)
-    matches = XH_MASTER_RE.findall(html)
+    matches = XH_MASTER_RE.findall(html) or XH_MASTER_FALLBACK_RE.findall(html)
     if not matches:
         return [], "no m3u8 preload link in page", None
-    tpl = [u for u in matches if "_TPL_" in u]
-    master_url = tpl[0] if tpl else matches[0]
+    master_url = _xh_pick_master(matches)
     master_text = await _xh_fetch(master_url)
     variants = _xh_parse_master(master_text, master_url)
     if not variants:
