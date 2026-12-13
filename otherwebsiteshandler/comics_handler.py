@@ -97,7 +97,8 @@ SITES = {
         "display_name": "SexKomix2",
         "domain": "sexkomix2.com",
         "allowed_hosts": frozenset({"sexkomix2.com", "www.sexkomix2.com", "imgen.sexkomix2.com"}),
-        "allowed_suffixes": (".sexkomix2.com",),
+        # 🆕 CDN moved to cdn<NNN>.ahacdn.com (شماره ممکنه عوض بشه → suffix)
+        "allowed_suffixes": (".sexkomix2.com", ".ahacdn.com"),
         "homepage": "https://sexkomix2.com/",
         "comic_url_patterns": [
             r"^https?://(?:www\.)?sexkomix2\.com/comicsx_en/[\w\-]+/?$",
@@ -107,12 +108,42 @@ SITES = {
             r"^https?://(?:www\.)?sexkomix2\.com/search.*$",
             r"^https?://(?:www\.)?sexkomix2\.com/tag_pagex.*$",
         ],
+        # 🆕 تصاویر الان روی cdn<NNN>.ahacdn.com/uploads_images/... هستن (قبلاً imgen)
+        # mini_ = thumbnailهای سایدبار → حذف با negative lookahead
         "image_patterns": [
-            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']+\.jpg',
-            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']+\.webp',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
         ],
         "comic_link_patterns": [
             r'href="(https?://(?:www\.)?sexkomix2\.com/comicsx_en/[\w\-]+)/?"',
+        ],
+    },
+    "wsexcomics": {
+        "display_name": "WSexComics",
+        "domain": "wsexcomics.com",
+        "allowed_hosts": frozenset({"wsexcomics.com", "www.wsexcomics.com", "imgen.sexkomix2.com"}),
+        # تصاویر روی imgen.sexkomix2.com و cdn<NNN>.ahacdn.com هم هستن
+        "allowed_suffixes": (".wsexcomics.com", ".sexkomix2.com", ".ahacdn.com"),
+        "homepage": "https://wsexcomics.com/",
+        "comic_url_patterns": [
+            r"^https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+/?$",
+        ],
+        "search_url_patterns": [
+            r"^https?://(?:www\.)?wsexcomics\.com/(?:search|tag)[\w\-/]*$",
+        ],
+        # کاور روی wsexcomics.com/uploads_images_sex/... و صفحات روی imgen/ahacdn
+        "image_patterns": [
+            r'https://(?:www\.)?wsexcomics\.com/uploads_images[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://(?:www\.)?wsexcomics\.com/uploads_images[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+        ],
+        "comic_link_patterns": [
+            r'href="(https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+)/?"',
         ],
     },
     "hentai_name": {

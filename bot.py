@@ -606,6 +606,11 @@ from otherwebsiteshandler.diskwala_handler import (
     is_diskwala_url, extract_diskwala_qualities,
     download_diskwala_direct, download_diskwala_m3u8, diskwala_sessions,
 )
+# 🆕 Milfzr (RE شده: <source src="/media/...mp4"> مستقیم داخل صفحه؛ مسیر generic به تبلیغات ریدایرکت می‌شه)
+from otherwebsiteshandler.milfzr_handler import (
+    is_milfzr_url, extract_milfzr_qualities,
+    download_milfzr_direct, download_milfzr_m3u8, milfzr_sessions,
+)
 # 🆕 PornVov (RE شده: kt_player generate_mp4 → AES decrypt → API عمومی OK.ru → MP4 مستقیم okcdn)
 from otherwebsiteshandler.pornvov_handler import (
     is_pornvov_url, extract_pornvov_qualities,
@@ -661,6 +666,7 @@ from otherwebsiteshandler.comics_handler import (
     is_hentai18_url, is_sexcomix_me_url, is_xlecx_url,
     is_comics_moon_url, is_comicsporn_url, is_zzcartoon_url,
     is_comicsflix_url, is_eggporncomics_url, is_eahentai_url,
+    is_wsexcomics_url,
     _get_site_key_from_url as _get_comic_site_key,
     _is_comic_url as _is_comic_page_url,
     _is_search_url as _is_comic_search_url,
@@ -6483,6 +6489,7 @@ async def generic_url_handler(event):
         is_hentai18_url, is_sexcomix_me_url, is_xlecx_url,
         is_comics_moon_url, is_comicsporn_url, is_zzcartoon_url,
         is_comicsflix_url, is_eggporncomics_url, is_eahentai_url,
+        is_wsexcomics_url,
     ]
     for _is_comic_fn in _comic_url_fns:
         if _is_comic_fn(target_url):
@@ -20349,6 +20356,11 @@ process_diskwala_request, diskwala_quality_callback, diskwala_cancel_callback = 
     "dwl", extract_diskwala_qualities, download_diskwala_direct, download_diskwala_m3u8,
     diskwala_sessions, "DiskWala",
 )
+# 🆕 Milfzr — کیفیت‌ها: تک mp4 مستقیم
+process_milfzr_request, milfzr_quality_callback, milfzr_cancel_callback = _make_site_handler(
+    "mfz", extract_milfzr_qualities, download_milfzr_direct, download_milfzr_m3u8,
+    milfzr_sessions, "Milfzr",
+)
 
 # 🆕 PornVov (RE: kt_player generate_mp4 → AES-256-CBC/PBKDF2-SHA512 decrypt → API OK.ru → MP4 مستقیم okcdn)
 process_pornvov_request, pornvov_quality_callback, pornvov_cancel_callback = _make_site_handler(
@@ -20779,6 +20791,7 @@ NEW_SITE_HANDLERS = [
     (is_fux_url, process_fux_request, "Fux"),
     (is_hoes_url, process_hoes_request, "Hoes.tube"),
     (is_fotonovelas_url, process_fotonovelas_request, "FotonovelasXXX"),
+    (is_milfzr_url, process_milfzr_request, "Milfzr"),
 ]
 
 # ─── XXXBP (custom handlers: needs page_url + video_url) ───
@@ -24995,6 +25008,8 @@ async def main():
     # 🆕 DiskWala
     client.add_event_handler(diskwala_quality_callback, events.CallbackQuery(pattern=r"dwl_q_.+"))
     client.add_event_handler(diskwala_cancel_callback, events.CallbackQuery(pattern=r"dwl_cancel_.+"))
+    client.add_event_handler(milfzr_quality_callback, events.CallbackQuery(pattern=r"mfz_q_.+"))
+    client.add_event_handler(milfzr_cancel_callback, events.CallbackQuery(pattern=r"mfz_cancel_.+"))
     client.add_event_handler(porntop_quality_callback, events.CallbackQuery(pattern=r"ptp2_q_.+"))
     client.add_event_handler(porntop_cancel_callback, events.CallbackQuery(pattern=r"ptp2_cancel_.+"))
     # 🆕 PornVov + Xfantazy
