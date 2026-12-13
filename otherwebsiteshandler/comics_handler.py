@@ -146,6 +146,32 @@ SITES = {
             r'href="(https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+)/?"',
         ],
     },
+    "goldencomics": {
+        "display_name": "GoldenComics",
+        "domain": "goldencomics.art",
+        "allowed_hosts": frozenset({"goldencomics.art", "www.goldencomics.art"}),
+        "allowed_suffixes": (".goldencomics.art",),
+        "homepage": "https://goldencomics.art/",
+        # صفحه‌ی کمیک: /<slug>/ — مسیرهای ثابت رو با lookahead حذف کن
+        "comic_url_patterns": [
+            r"^https?://(?:www\.)?goldencomics\.art/(?!tags?/?$|categories?/?$|artists?/?$|tag/|category/)[\w\-]+/?$",
+        ],
+        "search_url_patterns": [
+            r"^https?://(?:www\.)?goldencomics\.art/tag/[\w\-]+/?$",
+            r"^https?://(?:www\.)?goldencomics\.art/category/[\w\-]+/?$",
+            r"^https?://(?:www\.)?goldencomics\.art/\?s=.*$",
+        ],
+        # تصاویر: wp-content/uploads/YYYY/MM/<slug>-porn-comic-picture-N.webp|jpg
+        # 🆕 filter_slug_from_url: کاورهای «کمیک‌های مرتبط» هم همین قالب رو دارن →
+        # بعد از استخراج، فقط تصاویری که slug خود صفحه توشون هست نگه داشته می‌شن
+        "image_patterns": [
+            r'https://(?:www\.)?goldencomics\.art/wp-content/uploads/[^"\']*?-porn-comic-picture-\d+\.(?:webp|jpg|png)',
+        ],
+        "comic_link_patterns": [
+            r'href="(https?://(?:www\.)?goldencomics\.art/(?!tags?/?|categories?/?|artists?/?|category/|tag/|wp-|feed|privacy|dmca|contact|about)[\w\-]+)/?"',
+        ],
+        "filter_slug_from_url": True,
+    },
     "hentai_name": {
         "display_name": "Hentai.name",
         "domain": "hentai.name",
@@ -615,6 +641,18 @@ def _extract_images_from_html(html: str, site_key: str, base_url: str) -> List[s
                 seen.add(url)
                 images.append(url)
     
+    # 🆕 فیلتر بر اساس slug صفحه (برای سایت‌هایی مثل goldencomics که کاور
+    # «کمیک‌های مرتبط» هم با همون قالب اسم‌گذاری می‌شن)
+    if cfg.get("filter_slug_from_url") and images:
+        try:
+            slug = base_url.rstrip("/").rsplit("/", 1)[-1].lower()
+            if slug and len(slug) > 3:
+                filtered = [u for u in images if slug in u.lower()]
+                if filtered:
+                    images = filtered
+        except Exception:
+            pass
+
     return images
 
 

@@ -666,7 +666,7 @@ from otherwebsiteshandler.comics_handler import (
     is_hentai18_url, is_sexcomix_me_url, is_xlecx_url,
     is_comics_moon_url, is_comicsporn_url, is_zzcartoon_url,
     is_comicsflix_url, is_eggporncomics_url, is_eahentai_url,
-    is_wsexcomics_url,
+    is_wsexcomics_url, is_goldencomics_url,
     _get_site_key_from_url as _get_comic_site_key,
     _is_comic_url as _is_comic_page_url,
     _is_search_url as _is_comic_search_url,
@@ -6489,7 +6489,7 @@ async def generic_url_handler(event):
         is_hentai18_url, is_sexcomix_me_url, is_xlecx_url,
         is_comics_moon_url, is_comicsporn_url, is_zzcartoon_url,
         is_comicsflix_url, is_eggporncomics_url, is_eahentai_url,
-        is_wsexcomics_url,
+        is_wsexcomics_url, is_goldencomics_url,
     ]
     for _is_comic_fn in _comic_url_fns:
         if _is_comic_fn(target_url):

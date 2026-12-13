@@ -181,10 +181,20 @@ async def _probe_mp4_info(video_url: str) -> Tuple[int, int]:
 async def download_milfzr_direct(
     url: str, filepath: str, progress_cb: ProgressCallback
 ) -> Tuple[bool, str, int]:
-    """دانلود مستقیم mp4 با Referer (بدون Referer → ریدایرکت تبلیغاتی)."""
+    """دانلود مستقیم mp4 با Referer (بدون Referer → ریدایرکت تبلیغاتی).
+
+    🆕 سرعت: بنچمارک نشون داد milfzr پهنای‌بند رو per-IP محدود می‌کنه
+    (~1.9MB/s سقف — با ۸ و ۱۶ اتصال یکسانه، ۲۴ اتصال → Connection Reset).
+    پس ۸ worker × chunkهای 10MB: همون سقف سرعت با اتصال‌های کمتر و پایدارتر.
+    """
     # ۱) multi-segment (سریع)
+    # 🆕 force_http11: هر worker اتصال TCP جداگانه می‌گیره — H2 multiplexing
+    # روی سرور milfzr باعث «HTTP/2 stream error» و throttling مشترک می‌شد
+    # 🆕 chunkهای 6MB: سرور بعد از ~200MB به‌ازای هر IP شروع به throttle می‌کنه؛
+    # chunkهای کوچک‌تر = اتصال موازی بیشتر برای آخرین بخش (tail سریع‌تر)
     success, error, size = await _download_direct_multi_impl(
-        url, filepath, progress_cb, referer=HOMEPAGE
+        url, filepath, progress_cb, referer=HOMEPAGE,
+        num_workers=8, chunk_size=6 * 1024 * 1024, force_http11=True,
     )
     if success:
         return True, "", size
