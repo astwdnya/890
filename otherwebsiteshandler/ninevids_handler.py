@@ -208,13 +208,19 @@ async def extract_ninevids_qualities(url: str) -> Tuple[List[dict], str]:
     mp4_url: Optional[str] = None
     poster_url: Optional[str] = None
 
-    # ── مسیر ۱ (اصلی): iframe پلاگین → base64 → تگ video ──
+    # ── مسیر ۱ (اصلی): iframe پلاگین → base64 → تگ video/source ──
     iframe_url: Optional[str] = None
     for m in _PLAYER_IFRAME_RE.finditer(html):
         decoded = _decode_player_q(m.group(2))
         if not decoded:
             continue
         mv = _VIDEO_TAG_SRC_RE.search(decoded)
+        if not mv:
+            # 🆕 ساختار جدیدتر پلیر: <video> خودش src ندارد — لینک MP4 روی
+            # تگ <source> فرزند است (پراب زنده 2026-12: cdn6/media/2026/12)
+            ms = _SOURCE_TAG_SRC_RE.search(decoded)
+            if ms:
+                mv = ms
         if mv:
             mp4_url = mv.group(1).strip()
             mp = re.search(r'\bposter=["\']([^"\']+)["\']', decoded, re.I)
@@ -222,11 +228,16 @@ async def extract_ninevids_qualities(url: str) -> Tuple[List[dict], str]:
             iframe_url = m.group(1).strip()
             break
 
-    # ── مسیر ۲ (fallback): تگ video مستقیم داخل صفحه ──
+    # ── مسیر ۲ (fallback): تگ video یا source مستقیم داخل صفحه ──
     if not mp4_url:
         mv = re.search(
             r'<video[^>]*\bsrc=["\']([^"\']+\.mp4[^"\']*)["\']', html, re.I
         )
+        if not mv:
+            # 🆕 پلیر ممکنه source را هم در خود صفحه بگذارد
+            mv = re.search(
+                r'<source[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']', html, re.I
+            )
         if mv:
             mp4_url = mv.group(1).strip()
 

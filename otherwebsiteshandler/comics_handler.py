@@ -97,7 +97,8 @@ SITES = {
         "display_name": "SexKomix2",
         "domain": "sexkomix2.com",
         "allowed_hosts": frozenset({"sexkomix2.com", "www.sexkomix2.com", "imgen.sexkomix2.com"}),
-        "allowed_suffixes": (".sexkomix2.com",),
+        # 🆕 CDN moved to cdn<NNN>.ahacdn.com (شماره ممکنه عوض بشه → suffix)
+        "allowed_suffixes": (".sexkomix2.com", ".ahacdn.com"),
         "homepage": "https://sexkomix2.com/",
         "comic_url_patterns": [
             r"^https?://(?:www\.)?sexkomix2\.com/comicsx_en/[\w\-]+/?$",
@@ -107,13 +108,69 @@ SITES = {
             r"^https?://(?:www\.)?sexkomix2\.com/search.*$",
             r"^https?://(?:www\.)?sexkomix2\.com/tag_pagex.*$",
         ],
+        # 🆕 تصاویر الان روی cdn<NNN>.ahacdn.com/uploads_images/... هستن (قبلاً imgen)
+        # mini_ = thumbnailهای سایدبار → حذف با negative lookahead
         "image_patterns": [
-            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']+\.jpg',
-            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']+\.webp',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
         ],
         "comic_link_patterns": [
             r'href="(https?://(?:www\.)?sexkomix2\.com/comicsx_en/[\w\-]+)/?"',
         ],
+    },
+    "wsexcomics": {
+        "display_name": "WSexComics",
+        "domain": "wsexcomics.com",
+        "allowed_hosts": frozenset({"wsexcomics.com", "www.wsexcomics.com", "imgen.sexkomix2.com"}),
+        # تصاویر روی imgen.sexkomix2.com و cdn<NNN>.ahacdn.com هم هستن
+        "allowed_suffixes": (".wsexcomics.com", ".sexkomix2.com", ".ahacdn.com"),
+        "homepage": "https://wsexcomics.com/",
+        "comic_url_patterns": [
+            r"^https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+/?$",
+        ],
+        "search_url_patterns": [
+            r"^https?://(?:www\.)?wsexcomics\.com/(?:search|tag)[\w\-/]*$",
+        ],
+        # کاور روی wsexcomics.com/uploads_images_sex/... و صفحات روی imgen/ahacdn
+        "image_patterns": [
+            r'https://(?:www\.)?wsexcomics\.com/uploads_images[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://(?:www\.)?wsexcomics\.com/uploads_images[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+        ],
+        "comic_link_patterns": [
+            r'href="(https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+)/?"',
+        ],
+    },
+    "goldencomics": {
+        "display_name": "GoldenComics",
+        "domain": "goldencomics.art",
+        "allowed_hosts": frozenset({"goldencomics.art", "www.goldencomics.art"}),
+        "allowed_suffixes": (".goldencomics.art",),
+        "homepage": "https://goldencomics.art/",
+        # صفحه‌ی کمیک: /<slug>/ — مسیرهای ثابت رو با lookahead حذف کن
+        "comic_url_patterns": [
+            r"^https?://(?:www\.)?goldencomics\.art/(?!tags?/?$|categories?/?$|artists?/?$|tag/|category/)[\w\-]+/?$",
+        ],
+        "search_url_patterns": [
+            r"^https?://(?:www\.)?goldencomics\.art/tag/[\w\-]+/?$",
+            r"^https?://(?:www\.)?goldencomics\.art/category/[\w\-]+/?$",
+            r"^https?://(?:www\.)?goldencomics\.art/\?s=.*$",
+        ],
+        # تصاویر: wp-content/uploads/YYYY/MM/<slug>-porn-comic-picture-N.webp|jpg
+        # 🆕 filter_slug_from_url: کاورهای «کمیک‌های مرتبط» هم همین قالب رو دارن →
+        # بعد از استخراج، فقط تصاویری که slug خود صفحه توشون هست نگه داشته می‌شن
+        "image_patterns": [
+            r'https://(?:www\.)?goldencomics\.art/wp-content/uploads/[^"\']*?-porn-comic-picture-\d+\.(?:webp|jpg|png)',
+        ],
+        "comic_link_patterns": [
+            r'href="(https?://(?:www\.)?goldencomics\.art/(?!tags?/?|categories?/?|artists?/?|category/|tag/|wp-|feed|privacy|dmca|contact|about)[\w\-]+)/?"',
+        ],
+        "filter_slug_from_url": True,
     },
     "hentai_name": {
         "display_name": "Hentai.name",
@@ -665,6 +722,18 @@ def _extract_images_from_html(html: str, site_key: str, base_url: str) -> List[s
                 seen.add(url)
                 images.append(url)
     
+    # 🆕 فیلتر بر اساس slug صفحه (برای سایت‌هایی مثل goldencomics که کاور
+    # «کمیک‌های مرتبط» هم با همون قالب اسم‌گذاری می‌شن)
+    if cfg.get("filter_slug_from_url") and images:
+        try:
+            slug = base_url.rstrip("/").rsplit("/", 1)[-1].lower()
+            if slug and len(slug) > 3:
+                filtered = [u for u in images if slug in u.lower()]
+                if filtered:
+                    images = filtered
+        except Exception:
+            pass
+
     return images
 
 
