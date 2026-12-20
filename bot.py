@@ -3121,6 +3121,53 @@ async def get_video_thumbnail(filepath: str) -> Optional[str]:
     return None
 
 
+# 🆕 mime-type درست برای فرمت‌های صوتی — mimetypes استاندارد برای m4a
+# مقدار نامعتبر «audio/m4a» می‌ده و تلگرام فایل رو به‌صورت document خام
+# نشون می‌ده به‌جای پلیر موزیک. m4a/m4b درستش «audio/mp4» هست.
+_AUDIO_MIME_MAP = {
+    ".m4a": "audio/mp4",
+    ".m4b": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".wma": "audio/x-ms-wma",
+}
+
+
+async def _normalize_audio_thumb(thumb_path: str, tmp_files: list) -> Optional[str]:
+    """تامبنیل رو به JPEG RGB حداکثر 320×320 تبدیل می‌کنه (الزام تلگرام).
+
+    اگه خود فایل قبلاً JPEG کوچیک مناسب باشه همون برمی‌گرده؛ در غیر این
+    صورت نسخه‌ی نرمال‌شده می‌سازه و مسیرش رو به tmp_files اضافه می‌کنه
+    تا در finally پاک بشه."""
+    try:
+        if not thumb_path or not os.path.exists(thumb_path):
+            return None
+        lower = thumb_path.lower()
+        if lower.endswith((".jpg", ".jpeg")):
+            # JPEG هست — فقط سایز چک کن؛ اگه >320 هم تلگرام خودش کراپ می‌کنه
+            # ولی برای اطمینان از وزن، کوچک‌ترش می‌کنیم
+            pass
+        from PIL import Image
+        img = Image.open(thumb_path)
+        img = img.convert("RGB")
+        if img.width > 320 or img.height > 320:
+            img.thumbnail((320, 320), Image.LANCZOS)
+        out_path = thumb_path + "_norm.jpg"
+        img.save(out_path, "JPEG", quality=85)
+        if os.path.getsize(out_path) > 0:
+            tmp_files.append(out_path)
+            return out_path
+        return None
+    except Exception as e:
+        logger.debug(f"audio thumb normalize failed: {e}")
+        # fallback: خود فایل اصلی (شاید JPEG قابل قبولی باشه)
+        return thumb_path if os.path.exists(thumb_path) else None
+
+
 async def send_file_with_progress(
     client,
     chat_id: int,
@@ -3133,6 +3180,8 @@ async def send_file_with_progress(
     ul_id: str = None,
     force_document: bool = False,
     force_audio: bool = False,
+    audio_title: str = "",
+    audio_performer: str = "",
     progress_label: str = "📤 Uploading",
     progress_base: int = 0,
     progress_total: int = None,
@@ -3191,8 +3240,8 @@ async def send_file_with_progress(
                 tmp_files.append(fast_path)
 
         # صدا: استخراج کاور از تگ‌های ID3
-        audio_title = ""
-        audio_performer = ""
+        # 🆕 audio_title/audio_performer از caller (متادیتای یوتیوب) پاک نمی‌شن —
+        # m4aهای واسطه تگ ID3 ندارن؛ بدون این، پلیر موزیک اسم فایل رو نشون می‌ده
         if is_audio and not thumb_filepath:
             cover_path = filepath + "_cover.jpg"
             proc = await asyncio.create_subprocess_exec(
@@ -3228,8 +3277,13 @@ async def send_file_with_progress(
             out, _ = await probe.communicate()
             try:
                 tags = json.loads(out.decode()).get("format", {}).get("tags", {})
-                audio_title = tags.get("title", "")
-                audio_performer = tags.get("artist", "") or tags.get("TPE1", "")
+                # 🆕 caller-priority: مقدار پاس‌شده مقدمه، تگ‌های فایل فقط مکمل
+                audio_title = audio_title or tags.get("title", "")
+                audio_performer = (
+                    audio_performer
+                    or tags.get("artist", "")
+                    or tags.get("TPE1", "")
+                )
             except Exception:
                 pass
 
@@ -3333,8 +3387,13 @@ async def send_file_with_progress(
             )
         elif is_audio:
             audio_dur = int(duration) if duration and duration > 0 else 0
+            # 🆕 mime درست برای پلیر موزیک تلگرام — mimetypes برای m4a مقدار
+            # نامعتبرِ «audio/m4a» برمی‌گردونه و تلگرام فایل رو به‌جای پلیر موزیک
+            # به‌شکل document خام نشون می‌ده. m4a درستش «audio/mp4» هست.
+            audio_mime = _AUDIO_MIME_MAP.get(ext) or "audio/mpeg"
             attributes, mime_type = utils.get_attributes(
                 filepath,
+                mime_type=audio_mime,
                 attributes=[
                     DocumentAttributeAudio(
                         duration=audio_dur,
@@ -3346,8 +3405,12 @@ async def send_file_with_progress(
             )
             thumb_input = None
             if thumb_path and os.path.exists(thumb_path):
-                with open(thumb_path, "rb") as tf:
-                    thumb_input = await fast_upload_file(client, tf)
+                # 🆕 نرمال‌سازی تامبنیل برای تلگرام: JPEG RGB حداکثر 320×320
+                # (تامبنیل webp/png یا حجیم توسط تلگرام رد می‌شه)
+                norm_thumb = await _normalize_audio_thumb(thumb_path, tmp_files)
+                if norm_thumb and os.path.exists(norm_thumb):
+                    with open(norm_thumb, "rb") as tf:
+                        thumb_input = await fast_upload_file(client, tf)
             media = InputMediaUploadedDocument(
                 file=uploaded,
                 mime_type=mime_type,
@@ -8037,6 +8100,9 @@ async def ytvia_pick_callback(event):
             supports_streaming=(want["kind"] == "video"),
             thumb_filepath=sess.get("thumb_path") or None,
             force_audio=(want["kind"] == "audio"),
+            # 🆕 متادیتای یوتیوب → پلیر موزیک تلگرام (title/performer) + تامبنیل ویدیو
+            audio_title=(meta.get("title") or title or "") if want["kind"] == "audio" else "",
+            audio_performer=(meta.get("author") or "") if want["kind"] == "audio" else "",
         )
         # 🆕 توضیحاتِ کامل ویدیو — بعد از تحویلِ فایل فرستاده می‌شه نه قبلش
         await _ytvia_send_full_desc(event, meta)
