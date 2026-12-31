@@ -5822,6 +5822,14 @@ async def generic_url_handler(event):
     elif event.sender_id not in AUTHORIZED_USERS or event.raw_text.startswith("/"):
         return
 
+    # ─── Extractor: اگه نشست /extract فعاله، لینک/کیوورد رو خودش می‌گیره ───
+    try:
+        if await extract_handle_text(event):
+            return
+    except Exception as e:
+        logger.error(f"[EXTRACT] text routing error: {e}", exc_info=True)
+
+
     # ─── Face Swap: بررسی آیا کاربر عکس face برای face swap فرستاده ───
     if event.chat_id in user_state and user_state[event.chat_id].get("action") == "wait_for_face_swap":
         handled = await faceswap_process_callback(event)
@@ -19638,6 +19646,329 @@ async def inline_start_callback(event):
         logger.error(f"[INLINE-START] Error: {e}", exc_info=True)
 
 
+# ══════════════════════ EXTRACTOR (/extract — کراول عمیق سایت‌ها) ══════════════════════
+# فلوی کاربر: /extract → انتخاب نوع (GIFوعکس / ویدیو / هر سه) → لینک سایت → کیوورد →
+# کراول کامل آرشیو (صفحه‌به‌صفحه از روز اول) → ارسال مدیاهای مچ‌شده + دکمه‌ی توقف
+from extractor.shahvani_extractor import extract_site, is_shahvani_url
+from extractor.base import is_extractable_url, normalize_host as _extract_host
+
+extract_sessions: Dict[int, dict] = {}  # chat_id → {kind, stage, url, keyword, stop, task, stats_msg}
+
+
+async def extract_cmd(event):
+    """دستور /extract — منوی انتخاب نوع مدیا."""
+    buttons = [
+        [Button.inline("🖼 GIF و عکس", "extract_kind_gif_photo")],
+        [Button.inline("🎬 ویدیو", "extract_kind_video")],
+        [Button.inline("🎯 هر سه", "extract_kind_all")],
+        [Button.inline("❌ لغو", "extract_kind_cancel")],
+    ]
+    await event.reply(
+        "🔍 **اکسترکتور**\n\n"
+        "چه نوع مدیایی می‌خوای از سایت بکشم بیرون؟",
+        buttons=buttons,
+    )
+
+
+async def extract_kind_callback(event):
+    """انتخاب نوع مدیا → مرحله‌ی لینک."""
+    data = event.data.decode()  # extract_kind_<kind>
+    kind = data.split("_", 2)[2]
+    if kind == "cancel":
+        extract_sessions.pop(event.chat_id, None)
+        try:
+            await event.edit("❌ اکسترکت لغو شد.")
+        except Exception:
+            pass
+        await event.answer()
+        return
+    extract_sessions[event.chat_id] = {
+        "kind": kind,
+        "stage": "url",
+        "stop": False,
+        "task": None,
+        "stats_msg": None,
+        "sent_count": 0,
+    }
+    await event.answer()
+    try:
+        await event.edit(
+            "📩 **مرحله‌ی بعد:** لینک سایت یا صفحه رو بفرست\n"
+            "مثلا: `https://shahvani.com/`"
+        )
+    except Exception:
+        pass
+
+
+async def extract_stop_callback(event):
+    """دکمه‌ی توقف اکسترکت."""
+    sess = extract_sessions.get(event.chat_id)
+    if not sess:
+        await event.answer("چیزی برای توقف نیست", alert=True)
+        return
+    sess["stop"] = True
+    await event.answer("⏹ توقف ثبت شد — تا چند لحظه دیگه متوقف می‌شه", alert=False)
+    try:
+        sm = sess.get("stats_msg")
+        if sm:
+            await sm.edit(
+                f"⏹ **توقف اکسترکت ثبت شد** — تا چند لحظه دیگه متوقف می‌شه…\n"
+                f"📤 تا الان: {sess.get('sent_count', 0)} مدیا فرستاده شده",
+                buttons=None,
+            )
+    except Exception:
+        pass
+
+
+async def extract_handle_text(event) -> bool:
+    """دریافت لینک و کیوورد در مراحل /extract — True یعنی مدیریت شد."""
+    sess = extract_sessions.get(event.chat_id)
+    if not sess or sess.get("task_running"):
+        return False
+    text = (event.raw_text or "").strip()
+    if not text or text.startswith("/"):
+        return False
+
+    if sess.get("stage") == "url":
+        sess["url"] = text
+        sess["stage"] = "keyword"
+        await event.reply(
+            "🔑 **مرحله‌ی بعد:** کیوورد رو بفرست\n"
+            "(مثلا: `stepsis` — عنوان پست‌ها و متن‌هاشون با کیوورد چک می‌شه)"
+        )
+        return True
+
+    if sess.get("stage") == "keyword":
+        sess["keyword"] = text
+        sess["stage"] = "running"
+        task = asyncio.create_task(_extract_run(event))
+        sess["task"] = task
+        return True
+
+    return False
+
+
+async def _extract_download_media(item: dict) -> Optional[str]:
+    """دانلود مدیا به پوشه‌ی خروجی — None یعنی ناموفق/حجیم."""
+    try:
+        url = item["url"]
+        ext = os.path.splitext(url.split("?")[0])[1].lower() or ".jpg"
+        h = hashlib.md5(url.encode()).hexdigest()[:16]
+        filepath = os.path.join(OUTPUT_FOLDER, f"extract_{h}{ext}")
+        if os.path.exists(filepath) and os.path.getsize(filepath) > 1024:
+            return filepath
+        os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+        referer = f"https://{_extract_host(item.get('post_url') or url)}/"
+        timeout = ClientTimeout(total=60)
+        async with aiohttp.ClientSession() as s:
+            async with s.get(
+                url, timeout=timeout,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", "Referer": referer},
+            ) as r:
+                if r.status != 200:
+                    return None
+                data = await r.read()
+        if len(data) < 2048:
+            return None
+        if len(data) > 20 * 1024 * 1024:  # سقف ۲۰MB برای هر مدیا
+            return None
+        with open(filepath, "wb") as f:
+            f.write(data)
+        return filepath
+    except Exception as e:
+        logger.debug(f"[EXTRACT] media download failed: {e}")
+        return None
+
+
+async def _extract_run(event):
+    """حلقه‌ی اصلی اکسترکت — کراول، دانلود، ارسال آلبومی + پیشرفت + توقف."""
+    chat_id = event.chat_id
+    sess = extract_sessions.get(chat_id)
+    if not sess:
+        return
+    kind_map = {
+        "gif_photo": "🖼 GIF و عکس",
+        "video": "🎬 ویدیو",
+        "all": "🎯 هر سه",
+    }
+    kind_label = kind_map.get(sess.get("kind"), "🎯")
+    keyword = sess.get("keyword", "")
+    url = sess.get("url", "")
+    max_media = int(os.environ.get("EXTRACT_MAX_MEDIA", "300"))
+
+    status_msg = await event.reply(
+        f"🚀 **اکسترکت شروع شد**\n"
+        f"🌐 {url[:80]}\n"
+        f"🔑 کیوورد: `{keyword}`\n"
+        f"🎚 نوع: {kind_label}\n"
+        f"⏳ دارم کل آرشیو رو صفحه‌به‌صفحه می‌گردم (از روز اول ساخت سایت)…",
+        buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
+    )
+    sess["stats_msg"] = status_msg
+    sess["task_running"] = True
+
+    album = []           # مسیر فایل‌های عکس برای آلبوم بعدی
+    album_caption = ""
+    sent_count = 0
+    matched_count = 0
+    skipped_count = 0
+    last_edit = [time.time()]
+    tmp_paths = []
+
+    async def flush_album():
+        nonlocal sent_count, album, album_caption
+        if not album:
+            return
+        try:
+            await event.client.send_file(
+                chat_id, album, album=True, caption=album_caption[:1024],
+                parse_mode="md",
+            )
+            sent_count += len(album)
+        except FloodWaitError as e:
+            await asyncio.sleep(e.seconds + 2)
+            try:
+                await event.client.send_file(
+                    chat_id, album, album=True, caption=album_caption[:1024],
+                    parse_mode="md",
+                )
+                sent_count += len(album)
+            except Exception:
+                pass
+        except Exception as e:
+            logger.warning(f"[EXTRACT] album send failed: {e}")
+        finally:
+            for p in album:
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+            album = []
+            album_caption = ""
+
+    async def on_progress(stats):
+        now = time.time()
+        if now - last_edit[0] < 8:
+            return
+        last_edit[0] = now
+        try:
+            await status_msg.edit(
+                f"🔍 **در حال گشتن آرشیو…**\n"
+                f"📄 صفحه‌ی {stats.get('page', 0)} از آرشیو (بازشده: {stats.get('pages_done', 0)})\n"
+                f"👀 پست‌های دیده‌شده: {stats.get('posts_seen', 0)}\n"
+                f"🎯 مچ با کیوورد: {stats.get('matched_media', 0)}\n"
+                f"📤 ارسال‌شده: {sent_count}\n"
+                f"⏳ ادامه…",
+                buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
+            )
+        except Exception:
+            pass
+
+    try:
+        async for item in extract_site(
+            url, keyword, sess.get("kind", "all"),
+            on_progress=on_progress,
+            should_stop=lambda: bool(sess.get("stop")),
+            max_media=max_media,
+        ):
+            matched_count += 1
+            path = await _extract_download_media(item)
+            if not path:
+                skipped_count += 1
+                continue
+            tmp_paths.append(path)
+            caption = (
+                f"🎯 **{item.get('title', '')[:80]}**\n"
+                f"👤 {item.get('author', '')}\n"
+                f"🔗 {item.get('post_url', '')}"
+            )
+            if item["kind"] == "gif":
+                # GIF جدا فرستاده می‌شه (آلبوم mixed نش می‌شه)
+                await flush_album()
+                try:
+                    await event.client.send_file(
+                        chat_id, path,
+                        caption=caption[:1024],
+                        attributes=[DocumentAttributeAnimated()],
+                        force_document=False,
+                    )
+                    sent_count += 1
+                except FloodWaitError as e:
+                    await asyncio.sleep(e.seconds + 2)
+                    try:
+                        await event.client.send_file(
+                            chat_id, path,
+                            caption=caption[:1024],
+                            attributes=[DocumentAttributeAnimated()],
+                            force_document=False,
+                        )
+                        sent_count += 1
+                    except Exception:
+                        skipped_count += 1
+                except Exception as e:
+                    logger.debug(f"[EXTRACT] gif send failed: {e}")
+                    skipped_count += 1
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                await asyncio.sleep(1.0)
+            else:
+                # عکس‌ها آلبومی (تا ۱۰ تا با هم)
+                if len(album) >= 10:
+                    await flush_album()
+                    await asyncio.sleep(1.2)
+                if not album:
+                    album_caption = caption
+                album.append(path)
+                if sent_count + len(album) >= max_media:
+                    break
+
+            sess["sent_count"] = sent_count
+
+        await flush_album()
+    except asyncio.CancelledError:
+        for p in album:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+        raise
+    except Exception as e:
+        logger.error(f"[EXTRACT] run error: {e}", exc_info=True)
+        try:
+            await status_msg.edit(f"❌ اکسترکت با خطا متوقف شد: `{str(e)[:150]}`", buttons=None)
+        except Exception:
+            pass
+    finally:
+        for p in tmp_paths:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        sess["task_running"] = False
+
+    stopped = bool(sess.get("stop"))
+    cap_hit = matched_count >= max_media
+    summary = (
+        "⏹ اکسترکت **متوقف شد**" if stopped
+        else ("🏁 سقف تعداد مدیا پر شد" if cap_hit else "✅ اکسترکت **تمام شد** — کل آرشیو بررسی شد")
+    )
+    try:
+        await status_msg.edit(
+            f"{summary}\n"
+            f"👀 پست‌های بررسی‌شده با کیوورد `{keyword}`\n"
+            f"🎯 مچ‌شده: {matched_count}\n"
+            f"📤 ارسال‌شده: {sent_count}"
+            + (f"\n🚫 خطا/حجیم: {skipped_count}" if skipped_count else "")
+            + (f"\n\n💡 اگه خیلی زیاد بود، کیوورد دقیق‌تر بده یا سقف رو با EXTRACT_MAX_MEDIA ببر بالا." if cap_hit else ""),
+            buttons=None,
+        )
+    except Exception:
+        pass
+
+
 # ====================== YT-DLP GENERIC HANDLER ======================
 
 
@@ -25022,6 +25353,10 @@ async def main():
     )
     # AI command
     client.add_event_handler(ai_command, events.NewMessage(pattern=r"^/ai(\s|$)", incoming=True))
+    # 🆕 Extractor (/extract — کراول عمیق آرشیو سایت‌ها)
+    client.add_event_handler(extract_cmd, events.NewMessage(pattern=r"^/extract$", incoming=True))
+    client.add_event_handler(extract_kind_callback, events.CallbackQuery(pattern=r"^extract_kind_"))
+    client.add_event_handler(extract_stop_callback, events.CallbackQuery(pattern=r"^extract_stop$"))
 
     # ===== Message handlers (order matters - specific before generic) =====
     client.add_event_handler(admin_input_handler, events.NewMessage(incoming=True))
