@@ -19785,7 +19785,9 @@ async def inline_start_callback(event):
 # فلوی کاربر: /extract → انتخاب نوع (GIFوعکس / ویدیو / هر سه) → لینک سایت → کیوورد →
 # کراول کامل آرشیو (صفحه‌به‌صفحه از روز اول) → ارسال مدیاهای مچ‌شده + دکمه‌ی توقف
 from extractor.shahvani_extractor import extract_site, is_shahvani_url
-from extractor.base import is_extractable_url, normalize_host as _extract_host
+from extractor.base import is_extractable_url, normalize_host as _extract_host, parse_keywords as _extract_parse_keywords
+
+UNLIMITED_WORDS = {"0", "بدون محدودیت", "بی‌محدودیت", "بی نهایت", "بی‌نهایت", "نامحدود", "unlimited", "محدودیت نداره"}
 
 extract_sessions: Dict[int, dict] = {}  # chat_id → {kind, stage, url, keyword, stop, task, stats_msg}
 
@@ -19868,13 +19870,39 @@ async def extract_handle_text(event) -> bool:
         sess["url"] = text
         sess["stage"] = "keyword"
         await event.reply(
-            "🔑 **مرحله‌ی بعد:** کیوورد رو بفرست\n"
-            "(مثلا: `stepsis` — عنوان پست‌ها و متن‌هاشون با کیوورد چک می‌شه)"
+            "🔑 **مرحله‌ی بعد:** کیووردها رو بفرست — هر کدوم پیدا شد مچ حساب می‌شه (منطق OR)\n"
+            "مثلا: `اجی استپ-سیس خواهر آجی`\n"
+            "• فاصله = کیوورد جدا\n"
+            "• خط‌تیره داخل کلمه = یه کلمه‌ی چندبخشی (استپ-سیس → استپسیس)\n"
+            "• اسم بازیگر خارجی هم جواب می‌ده (مثل `Haley Reed`)"
         )
         return True
 
     if sess.get("stage") == "keyword":
-        sess["keyword"] = text
+        kws = _extract_parse_keywords(text)
+        sess["keywords"] = kws
+        sess["stage"] = "limit"
+        kw_show = "` | `".join(kws[:12]) if kws else "(بدون کیوورد — همه)"
+        await event.reply(
+            f"✅ کیووردها ({len(kws)} تا): `{kw_show}`\n\n"
+            "🔢 **مرحله‌ی آخر:** چند مدیا می‌خوای؟\n"
+            "عدد بفرست (مثلا `50`) یا بنویس `بدون محدودیت`"
+        )
+        return True
+
+    if sess.get("stage") == "limit":
+        t = text.strip().lower()
+        if t in UNLIMITED_WORDS:
+            limit = 10000  # عملاً بدون محدودیت — دکمه‌ی توقف همیشه فعاله
+            limit_label = "بدون محدودیت"
+        elif t.isdigit() and int(t) > 0:
+            limit = int(t)
+            limit_label = str(limit)
+        else:
+            await event.reply("❌ عدد معتبر بفرست (مثلا `50`) یا بنویس `بدون محدودیت`")
+            return True
+        sess["limit"] = limit
+        sess["limit_label"] = limit_label
         sess["stage"] = "running"
         task = asyncio.create_task(_extract_run(event))
         sess["task"] = task
@@ -19927,15 +19955,17 @@ async def _extract_run(event):
         "all": "🎯 هر سه",
     }
     kind_label = kind_map.get(sess.get("kind"), "🎯")
-    keyword = sess.get("keyword", "")
+    keywords = sess.get("keywords") or _extract_parse_keywords(sess.get("keyword", ""))
     url = sess.get("url", "")
-    max_media = int(os.environ.get("EXTRACT_MAX_MEDIA", "300"))
+    max_media = sess.get("limit") or int(os.environ.get("EXTRACT_MAX_MEDIA", "300"))
+    limit_label = sess.get("limit_label") or str(max_media)
 
+    kw_show = "` | `".join(keywords[:12]) if keywords else "(بدون کیوورد — همه)"
     status_msg = await event.reply(
         f"🚀 **اکسترکت شروع شد**\n"
         f"🌐 {url[:80]}\n"
-        f"🔑 کیوورد: `{keyword}`\n"
-        f"🎚 نوع: {kind_label}\n"
+        f"🔑 کیووردها ({len(keywords)}): {kw_show}\n"
+        f"🔢 تعداد: {limit_label} | 🎚 نوع: {kind_label}\n"
         f"⏳ دارم کل آرشیو رو صفحه‌به‌صفحه می‌گردم (از روز اول ساخت سایت)…",
         buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
     )
@@ -20001,7 +20031,7 @@ async def _extract_run(event):
 
     try:
         async for item in extract_site(
-            url, keyword, sess.get("kind", "all"),
+            url, keywords, sess.get("kind", "all"),
             on_progress=on_progress,
             should_stop=lambda: bool(sess.get("stop")),
             max_media=max_media,
@@ -20093,7 +20123,7 @@ async def _extract_run(event):
     try:
         await status_msg.edit(
             f"{summary}\n"
-            f"👀 پست‌های بررسی‌شده با کیوورد `{keyword}`\n"
+            f"👀 با کیووردها: {kw_show}\n"
             f"🎯 مچ‌شده: {matched_count}\n"
             f"📤 ارسال‌شده: {sent_count}"
             + (f"\n🚫 خطا/حجیم: {skipped_count}" if skipped_count else "")

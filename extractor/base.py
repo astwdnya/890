@@ -70,3 +70,32 @@ def kind_allowed(item_kind: str, wanted: str) -> bool:
 
 def clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip()
+
+
+def parse_keywords(text: str) -> list:
+    """پارس کیووردهای چندگانه — منطق OR (هر کیوورد جدا حساب می‌شه).
+
+    قواعد:
+      • فاصله = جداکننده‌ی کیوورد  → «اجی خواهر» = ["اجی", "خواهر"]
+      • خط تیره داخل کلمه = یه کلمه‌ی چندبخشی → «استپ-سیس» = ["استپسیس"]
+    خروجی: لیست کیووردها (lowercase، بدون تکرار دقیق)
+    """
+    kws = []
+    for token in (text or "").split():
+        token = token.strip().lower()
+        if not token:
+            continue
+        if "-" in token:
+            token = token.replace("-", "")
+        if token and token not in kws:
+            kws.append(token)
+    return kws
+
+
+def matches_any(haystack: str, keywords: list) -> bool:
+    """OR-match: اگه «هر» کدوم از کیووردها توی متن بود → مچ.
+    لیست خالی یعنی بدون فیلتر (همه)."""
+    if not keywords:
+        return True
+    hay = (haystack or "").lower()
+    return any(kw in hay for kw in keywords)

@@ -31,7 +31,7 @@ from urllib.parse import urljoin
 import aiohttp
 from aiohttp import ClientTimeout
 
-from .base import clean_text, detect_media_kind, kind_allowed, normalize_host
+from .base import clean_text, detect_media_kind, kind_allowed, matches_any, normalize_host, parse_keywords
 
 logger = logging.getLogger("Extractor.Shahvani")
 
@@ -114,19 +114,17 @@ def _parse_blocks(html: str):
     return out
 
 
-def _matches(item: dict, kw: str) -> bool:
-    """کیوورد در عنوان/slug/alt/متن بلاک — بدون کیوورد یعنی همه."""
-    if not kw:
-        return True
+def _matches(item: dict, keywords: list) -> bool:
+    """OR-match: هر کدوم از کیووردها در عنوان/slug/alt/متن بلاک — لیست خالی یعنی همه."""
     hay = " ".join(
         [item["title"], item["title"], item["slug"], item["alt"], item["block_text"]]
-    ).lower()
-    return kw in hay
+    )
+    return matches_any(hay, keywords)
 
 
 async def extract_shahvani(
     url: str,
-    keyword: str,
+    keyword,
     kind: str,
     *,
     on_progress: Optional[Callable] = None,
@@ -136,9 +134,12 @@ async def extract_shahvani(
 ) -> AsyncGenerator[dict, None]:
     """کراول کامل آرشیو عکس‌های shahvani — از صفحه ۱ تا آخر آرشیو یا توقف.
 
+    keyword: یه رشته‌ی چندکیووردی («اجی استپ-سیس خواهر») یا لیست — منطق OR:
+    هر پستی که «هر کدوم» از کیووردها رو داشته باشه مچ می‌شه (نه همه‌شون).
+
     🆕 صفحات به‌صورت دسته‌ای موازی گرفته می‌شن (batch_size صفحه هم‌زمان) —
     کراول کامل آرشیو از ~۱۰۰ دقیقه به ~۱۰-۱۵ دقیقه می‌رسه."""
-    kw = (keyword or "").strip().lower()
+    kws = parse_keywords(keyword) if isinstance(keyword, str) else [k.lower() for k in (keyword or [])]
     seen_urls: set = set()
     matched_media = 0
     pages_done = 0
@@ -182,7 +183,7 @@ async def extract_shahvani(
                 for item in blocks:
                     if should_stop and should_stop():
                         return
-                    if not _matches(item, kw):
+                    if not _matches(item, kws):
                         continue
                     for media_url in item["media"]:
                         if should_stop and should_stop():
