@@ -723,7 +723,8 @@ async def download_m3u8(
 
 
 def _format_progress_bar(downloaded: int, total: int, speed: float, elapsed: float,
-                         completed_chunks: int = 0, total_chunks: int = 0) -> str:
+                         completed_chunks: int = 0, total_chunks: int = 0,
+                         num_workers: int = 0) -> str:
     """
     ساخت progress message زیبا با progress bar (مثل هندلرهای قدیمی).
 
@@ -749,7 +750,7 @@ def _format_progress_bar(downloaded: int, total: int, speed: float, elapsed: flo
         eta_m, eta_s = divmod(eta_secs, 60)
         chunks_info = ""
         if total_chunks > 0:
-            chunks_info = f"\n📦 {completed_chunks}/{total_chunks} chunks • 🔥 16x"
+            chunks_info = f"\n📦 {completed_chunks}/{total_chunks} chunks • 🔥 {num_workers}x"
         return (
             f"📥 **Downloading...**\n`[{bar}]`\n"
             f"💾 {dl_mb:.1f}/{total_mb:.1f} MB  •  ⚡ {speed_mb:.1f} MB/s\n"
@@ -773,6 +774,7 @@ async def download_direct_multi(
     max_filesize: int = MAX_DOWNLOAD_SIZE,
     num_workers: int = 16,
     chunk_size: int = 5 * 1024 * 1024,  # 5 MB per chunk
+    force_http11: bool = False,  # 🆕 هر worker = اتصال TCP جدا (بدون H2 multiplexing)
 ) -> Tuple[bool, str, int]:
     """
     دانلود سریع با Work-Queue Multi-Segment (16 worker موازی).
@@ -832,6 +834,7 @@ async def download_direct_multi(
                 url, impersonate="chrome",
                 headers={**headers, "Range": "bytes=0-1023"},
                 timeout=30, verify=False, stream=True,
+                **({"http_version": 2} if force_http11 else {}),  # 2 = V1_1
             )
             # نباید بسته بشه - باید status_code رو نگه داریم و بعد ببندیم
             head_status = head_resp.status_code
@@ -924,6 +927,7 @@ async def download_direct_multi(
             downloaded_bytes = [0] * total_chunks
             completed_chunks = [0]
             failed_chunks = []
+            requeued_counts = [0] * total_chunks  # 🆕 چند بار هر chunk دوباره صف شده
             start_time = time.time()
             last_update = [0.0]
             progress_lock = asyncio.Lock()
@@ -943,7 +947,7 @@ async def download_direct_multi(
                 speed = total_dl / elapsed if elapsed > 0 else 0
                 msg = _format_progress_bar(
                     total_dl, total_size, speed, elapsed,
-                    completed_chunks[0], total_chunks
+                    completed_chunks[0], total_chunks, num_workers
                 )
                 try:
                     await progress_cb(msg)
@@ -976,17 +980,18 @@ async def download_direct_multi(
                                 allow_redirects=True,
                                 timeout=300,
                                 stream=True,
+                                **({"http_version": 2} if force_http11 else {}),  # 2 = V1_1
                             )
 
                             if resp.status_code not in (200, 206):
                                 raise Exception(f"HTTP {resp.status_code}")
 
                             # دانلود chunk به memory (چون کوچیکه - 5MB)
-                            chunk_data = b""
+                            chunk_data = bytearray()
                             async for piece in resp.aiter_content():
                                 if not piece:
                                     continue
-                                chunk_data += piece
+                                chunk_data += piece  # bytearray += → O(n)، بدون کپی تکراری
 
                             if len(chunk_data) != expected_size:
                                 raise Exception(
@@ -1022,12 +1027,24 @@ async def download_direct_multi(
                             if attempt < max_retries - 1:
                                 await asyncio.sleep(1.5 * (attempt + 1))
                             else:
-                                failed_chunks.append((c_idx, str(e)))
-                                return False
+                                # 🆕 به‌جای مردن worker: chunk برگردونه می‌شه به صف
+                                # (تا ۲ بار) — سرورهای ناپایدار اتصال‌ها رو mid-stream
+                                # می‌بندن؛ اگه worker بمیره، tail با workerهای
+                                # باقی‌مونده خیلی کند می‌شه
+                                if requeued_counts[c_idx] < 2:
+                                    requeued_counts[c_idx] += 1
+                                    logger.debug(
+                                        "Chunk %d re-queued (pass %d)", c_idx, requeued_counts[c_idx]
+                                    )
+                                    await chunk_queue.put((c_idx, byte_start, byte_end))
+                                    await asyncio.sleep(0.5)
+                                else:
+                                    failed_chunks.append((c_idx, str(e)))
+                                break  # chunk بعدی از queue
                 return True
 
             # پیام شروع
-            await progress_cb(f"📥 **Downloading...**\n`[{('░' * 20)}]`\n💾 0.0/{total_size/1024/1024:.1f} MB  •  ⚡ 0.0 MB/s\n📊 0.0%  •  ⏱ ETA: --:--\n📦 0/{total_chunks} chunks • 🔥 16x")
+            await progress_cb(f"📥 **Downloading...**\n`[{('░' * 20)}]`\n💾 0.0/{total_size/1024/1024:.1f} MB  •  ⚡ 0.0 MB/s\n📊 0.0%  •  ⏱ ETA: --:--\n📦 0/{total_chunks} chunks • 🔥 {num_workers}x")
 
             # Step 4: اجرای worker ها به‌صورت موازی
             workers = [
@@ -1043,6 +1060,62 @@ async def download_direct_multi(
                 await shared_session.close()
                 cleanup_file(filepath)
                 raise
+
+            # 🆕 Recovery pass: تلاش نهایی برای chunk هایی که بعد از ۲ بار requeue
+            # هنوز موفق نشدن (سریالی، اتصال تازه) — قبل از بستن session
+            if failed_chunks:
+                recovery = list(failed_chunks)
+                failed_chunks.clear()
+                logger.info("Multi-segment recovery: retrying %d failed chunks", len(recovery))
+                for c_idx, byte_start, byte_end in recovery:
+                    expected_size = byte_end - byte_start + 1
+                    for attempt in range(3):
+                        try:
+                            resp = await shared_session.get(
+                                url, impersonate="chrome",
+                                headers={
+                                    "User-Agent": ua,
+                                    "Accept": "*/*",
+                                    "Accept-Language": "en-US,en;q=0.9",
+                                    "Referer": referer or "",
+                                    "Range": f"bytes={byte_start}-{byte_end}",
+                                },
+                                allow_redirects=True,
+                                timeout=300,
+                                stream=True,
+                                **({"http_version": 2} if force_http11 else {}),
+                            )
+                            if resp.status_code not in (200, 206):
+                                raise Exception(f"HTTP {resp.status_code}")
+                            chunk_data = bytearray()
+                            async for piece in resp.aiter_content():
+                                if not piece:
+                                    continue
+                                chunk_data += piece
+                            if len(chunk_data) != expected_size:
+                                raise Exception(
+                                    f"Size mismatch: expected {expected_size}, got {len(chunk_data)}"
+                                )
+                            if _HAS_AIOFILES:
+                                async with file_write_lock:
+                                    async with aiofiles.open(filepath, "r+b") as f:
+                                        await f.seek(byte_start)
+                                        await f.write(chunk_data)
+                            else:
+                                async with file_write_lock:
+                                    with open(filepath, "r+b") as f:
+                                        f.seek(byte_start)
+                                        f.write(chunk_data)
+                            downloaded_bytes[c_idx] = expected_size
+                            completed_chunks[0] += 1
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            if attempt < 2:
+                                await asyncio.sleep(2.0 * (attempt + 1))
+                            else:
+                                failed_chunks.append((c_idx, str(e)))
 
             # close shared session
             await shared_session.close()
@@ -1073,8 +1146,9 @@ async def download_direct_multi(
             if total_dl == 0:
                 cleanup_file(filepath)
                 return False, "Downloaded file is empty", 0
-            if total_dl < total_size * 0.95:
-                # اگه کمتر از 95% دانلود شده، fallback به download_direct
+            if total_dl < total_size:
+                # 🆕 سخت‌گیری کامل: فایل با «حفره» موفق حساب نمی‌شه —
+                # هر chunk ناقص = فایل خراب. fallback به direct (تک‌کانکشن)
                 logger.warning(
                     "Multi-segment incomplete: %d/%d bytes - falling back to direct",
                     total_dl, total_size

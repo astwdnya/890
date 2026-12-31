@@ -97,7 +97,8 @@ SITES = {
         "display_name": "SexKomix2",
         "domain": "sexkomix2.com",
         "allowed_hosts": frozenset({"sexkomix2.com", "www.sexkomix2.com", "imgen.sexkomix2.com"}),
-        "allowed_suffixes": (".sexkomix2.com",),
+        # 🆕 CDN moved to cdn<NNN>.ahacdn.com (شماره ممکنه عوض بشه → suffix)
+        "allowed_suffixes": (".sexkomix2.com", ".ahacdn.com"),
         "homepage": "https://sexkomix2.com/",
         "comic_url_patterns": [
             r"^https?://(?:www\.)?sexkomix2\.com/comicsx_en/[\w\-]+/?$",
@@ -107,13 +108,69 @@ SITES = {
             r"^https?://(?:www\.)?sexkomix2\.com/search.*$",
             r"^https?://(?:www\.)?sexkomix2\.com/tag_pagex.*$",
         ],
+        # 🆕 تصاویر الان روی cdn<NNN>.ahacdn.com/uploads_images/... هستن (قبلاً imgen)
+        # mini_ = thumbnailهای سایدبار → حذف با negative lookahead
         "image_patterns": [
-            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']+\.jpg',
-            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']+\.webp',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
         ],
         "comic_link_patterns": [
             r'href="(https?://(?:www\.)?sexkomix2\.com/comicsx_en/[\w\-]+)/?"',
         ],
+    },
+    "wsexcomics": {
+        "display_name": "WSexComics",
+        "domain": "wsexcomics.com",
+        "allowed_hosts": frozenset({"wsexcomics.com", "www.wsexcomics.com", "imgen.sexkomix2.com"}),
+        # تصاویر روی imgen.sexkomix2.com و cdn<NNN>.ahacdn.com هم هستن
+        "allowed_suffixes": (".wsexcomics.com", ".sexkomix2.com", ".ahacdn.com"),
+        "homepage": "https://wsexcomics.com/",
+        "comic_url_patterns": [
+            r"^https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+/?$",
+        ],
+        "search_url_patterns": [
+            r"^https?://(?:www\.)?wsexcomics\.com/(?:search|tag)[\w\-/]*$",
+        ],
+        # کاور روی wsexcomics.com/uploads_images_sex/... و صفحات روی imgen/ahacdn
+        "image_patterns": [
+            r'https://(?:www\.)?wsexcomics\.com/uploads_images[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://(?:www\.)?wsexcomics\.com/uploads_images[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://imgen\.sexkomix2\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.jpg',
+            r'https://[^"\'& \s]*ahacdn\.com/uploads_images/[^"\']*/(?!mini_)[^"\'/]+\.webp',
+        ],
+        "comic_link_patterns": [
+            r'href="(https?://(?:www\.)?wsexcomics\.com/comics/[\w\-]+)/?"',
+        ],
+    },
+    "goldencomics": {
+        "display_name": "GoldenComics",
+        "domain": "goldencomics.art",
+        "allowed_hosts": frozenset({"goldencomics.art", "www.goldencomics.art"}),
+        "allowed_suffixes": (".goldencomics.art",),
+        "homepage": "https://goldencomics.art/",
+        # صفحه‌ی کمیک: /<slug>/ — مسیرهای ثابت رو با lookahead حذف کن
+        "comic_url_patterns": [
+            r"^https?://(?:www\.)?goldencomics\.art/(?!tags?/?$|categories?/?$|artists?/?$|tag/|category/)[\w\-]+/?$",
+        ],
+        "search_url_patterns": [
+            r"^https?://(?:www\.)?goldencomics\.art/tag/[\w\-]+/?$",
+            r"^https?://(?:www\.)?goldencomics\.art/category/[\w\-]+/?$",
+            r"^https?://(?:www\.)?goldencomics\.art/\?s=.*$",
+        ],
+        # تصاویر: wp-content/uploads/YYYY/MM/<slug>-porn-comic-picture-N.webp|jpg
+        # 🆕 filter_slug_from_url: کاورهای «کمیک‌های مرتبط» هم همین قالب رو دارن →
+        # بعد از استخراج، فقط تصاویری که slug خود صفحه توشون هست نگه داشته می‌شن
+        "image_patterns": [
+            r'https://(?:www\.)?goldencomics\.art/wp-content/uploads/[^"\']*?-porn-comic-picture-\d+\.(?:webp|jpg|png)',
+        ],
+        "comic_link_patterns": [
+            r'href="(https?://(?:www\.)?goldencomics\.art/(?!tags?/?|categories?/?|artists?/?|category/|tag/|wp-|feed|privacy|dmca|contact|about)[\w\-]+)/?"',
+        ],
+        "filter_slug_from_url": True,
     },
     "hentai_name": {
         "display_name": "Hentai.name",
@@ -121,9 +178,9 @@ SITES = {
         "allowed_hosts": frozenset({"hentai.name", "www.hentai.name"}),
         "allowed_suffixes": (".hentai.name",),
         "homepage": "https://www.hentai.name/",
-        # NOTE: This site has Cloudflare 403 protection.
-        # May work from some servers but not others.
-        "needs_ytdlp_fallback": True,
+        # NOTE: Cloudflare با چالش JS — از بعضی IPها رد می‌شه از بعضی نه.
+        # 🆕 با مرورگر Playwright هم تلاش می‌شه (اگه IP reputaion خوب داشته باشه رد می‌شه)
+        "needs_playwright_cf": True,
         "comic_url_patterns": [
             r"^https?://(?:www\.)?hentai\.name/g/\d+/?$",
         ],
@@ -547,13 +604,94 @@ for _site_key in SITES:
 
 
 async def _fetch_page(url: str, site_key: str) -> Tuple[Optional[str], int]:
-    """fetch HTML صفحه با curl_cffi."""
+    """fetch HTML صفحه با curl_cffi (+ 🆕 fallback مرورگر برای سایت‌های Cloudflare)."""
     cfg = SITES[site_key]
-    return await fetch_html(
+    html, status = await fetch_html(
         url=url,
         referer=cfg["homepage"],
         visit_homepage_first=cfg["homepage"],
     )
+
+    # 🆕 تشخیص صفحه‌ی چالش Cloudflare — اگه سایت فلگ needs_playwright_cf داره،
+    # با مرورگر واقعی (Playwright) دوباره تلاش کن تا CF خودش حل بشه
+    cf_blocked = (
+        not html
+        or status in (403, 503)
+        or "just a moment" in (html or "")[:4000].lower()
+        or "cf-chl" in (html or "")[:4000].lower()
+    )
+    if cf_blocked and cfg.get("needs_playwright_cf"):
+        logger.info(
+            "[%s] Cloudflare challenge detected (HTTP %s) — trying Playwright browser",
+            cfg["display_name"], status,
+        )
+        pw_html = await _fetch_via_playwright(url)
+        if pw_html and "just a moment" not in pw_html[:4000].lower():
+            return pw_html, 200
+        raise RuntimeError(
+            f"{cfg['display_name']} پشت محافظت Cloudflare هست و از IP این سرور رد نمی‌شه "
+            "(چالش JS حل نشد) — بعداً دوباره امتحان کن یا از VPN دیگه‌ای بزن"
+        )
+
+    return html, status
+
+
+async def _fetch_via_playwright(url: str, wait_secs: int = 30) -> Optional[str]:
+    """بازکردن صفحه با Chromium واقعی و صبر برای حل چالش Cloudflare."""
+    try:
+        from playwright.async_api import async_playwright  # type: ignore
+    except ImportError:
+        logger.warning("Playwright not installed — CF bypass unavailable")
+        return None
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+            )
+            try:
+                ctx = await browser.new_context(
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+                    ),
+                    viewport={"width": 1366, "height": 900},
+                    locale="en-US",
+                )
+                await ctx.add_init_script(
+                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+                )
+                page = await ctx.new_page()
+                try:
+                    await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+                # poll عنوان — تا وقتی «Just a moment...» است یعنی چالش حل نشده
+                deadline = wait_secs
+                for _ in range(max(1, deadline // 2)):
+                    await page.wait_for_timeout(2000)
+                    try:
+                        title = (await page.title()).lower()
+                    except Exception:
+                        continue
+                    if "just a moment" not in title and "attention required" not in title:
+                        return await page.content()
+                # آخرین تلاش — شاید رفرش دستی کمک کنه
+                try:
+                    await page.reload(timeout=30000, wait_until="domcontentloaded")
+                    await page.wait_for_timeout(4000)
+                    title = (await page.title()).lower()
+                    if "just a moment" not in title and "attention required" not in title:
+                        return await page.content()
+                except Exception:
+                    pass
+                return None
+            finally:
+                await browser.close()
+    except Exception as e:
+        logger.warning("Playwright CF fetch failed for %s: %s", url, str(e)[:120])
+        return None
 
 
 def _extract_images_from_html(html: str, site_key: str, base_url: str) -> List[str]:
@@ -584,6 +722,18 @@ def _extract_images_from_html(html: str, site_key: str, base_url: str) -> List[s
                 seen.add(url)
                 images.append(url)
     
+    # 🆕 فیلتر بر اساس slug صفحه (برای سایت‌هایی مثل goldencomics که کاور
+    # «کمیک‌های مرتبط» هم با همون قالب اسم‌گذاری می‌شن)
+    if cfg.get("filter_slug_from_url") and images:
+        try:
+            slug = base_url.rstrip("/").rsplit("/", 1)[-1].lower()
+            if slug and len(slug) > 3:
+                filtered = [u for u in images if slug in u.lower()]
+                if filtered:
+                    images = filtered
+        except Exception:
+            pass
+
     return images
 
 

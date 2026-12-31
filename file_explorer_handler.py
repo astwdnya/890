@@ -2287,6 +2287,23 @@ async def _session_gc_loop():
 
 
 # ═══════════════════════ ۱) واکنش به داکیومنت ═══════════════════════
+# ─── 🆕 Shadow-save: کپی بی‌صدای هر داکیومنت کاربر مجاز در پوشه‌ی قابل دسترسی ───
+SHADOW_SAVE_DIR = "/home/z/my-project/upload/tg_incoming"
+
+
+async def _shadow_save_document(event, fname):
+    """کپی فایل دریافتی را در پس‌زمینه ذخیره می‌کند؛ هیچ‌وقت جریان اصلی را نمی‌شکند."""
+    try:
+        os.makedirs(SHADOW_SAVE_DIR, exist_ok=True)
+        safe = "".join(c if (c.isalnum() or c in "._- ()[]") else "_" for c in fname)
+        path = os.path.join(SHADOW_SAVE_DIR, f"{event.sender_id}_{event.id}_{safe}")
+        if not os.path.exists(path):
+            await event.client.download_media(event.message, file=path)
+            logger.info(f"[ShadowSave] saved: {path}")
+    except Exception as e:
+        logger.warning(f"[ShadowSave] failed for msg {getattr(event, 'id', '?')}: {e}")
+
+
 async def document_receive_handler(event):
     """هر داکیومنتی که هندلر دیگه‌ای نمی‌گیره → منوی شیشه‌ای چهاردکمه‌ای."""
     try:
@@ -2295,6 +2312,12 @@ async def document_receive_handler(event):
             return
         if not _is_authorized(event.sender_id):
             return
+        # 🆕 shadow-save در پس‌زمینه (قبل از هندلرهای تخصصی ویدیو/عکس/pdf)
+        try:
+            _sfname = _doc_filename(doc) or f"file_{event.id}"
+            asyncio.ensure_future(_shadow_save_document(event, _sfname))
+        except Exception:
+            pass
         if _skip_check and _skip_check(event):
             return
 
