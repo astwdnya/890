@@ -19795,6 +19795,14 @@ extract_sessions: Dict[int, dict] = {}  # chat_id → {kind, stage, url, keyword
 
 async def extract_cmd(event):
     """دستور /extract — منوی انتخاب نوع مدیا."""
+    _s = extract_sessions.get(event.chat_id)
+    if _s and _s.get("task_running"):
+        await event.reply(
+            "⚠️ یه اکسترکت **در حال اجرا** داری!\n"
+            "اگه می‌خوای متوقفش کنی:",
+            buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
+        )
+        return
     buttons = [
         [Button.inline("🖼 GIF و عکس", "extract_kind_gif_photo")],
         [Button.inline("🎬 ویدیو", "extract_kind_video")],
@@ -20120,13 +20128,21 @@ async def _extract_run(event):
     max_media = sess.get("limit") or int(os.environ.get("EXTRACT_MAX_MEDIA", "300"))
     limit_label = sess.get("limit_label") or str(max_media)
     kw_show = "` | `".join(keywords[:12]) if keywords else "(بدون کیوورد — همه)"
+    start_time = time.time()
+    is_video_kind = sess.get("kind") == "video"
+    crawl_batch = 30 if is_video_kind else 15
+
+    video_note = ""
+    if is_video_kind and is_shahvani_url(url):
+        video_note = "\nℹ️ این سایت تقریباً ویدیو نداره (عکس+گیف) — اسکن کامل آرشیو چند دقیقه طول می‌کشه؛ با ⏹ هر لحظه می‌تونی قطع کنی."
 
     status_msg = await event.reply(
         f"🚀 **اکسترکت شروع شد**\n"
         f"🌐 {url[:80]}\n"
         f"🔑 کیووردها ({len(keywords)}): {kw_show}\n"
         f"🔢 تعداد: {limit_label} | 🎚 نوع: {kind_label}\n"
-        f"📬 حالت: {'📤 ارسال همزمان' if mode == 'live' else '⏳ ارسال بعد از اتمام'}\n"
+        f"📬 حالت: {'📤 ارسال همزمان' if mode == 'live' else '⏳ ارسال بعد از اتمام'}"
+        f"{video_note}\n"
         f"⏳ دارم کل آرشیو رو صفحه‌به‌صفحه می‌گردم (از روز اول ساخت سایت)…",
         buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
     )
@@ -20200,6 +20216,8 @@ async def _extract_run(event):
         if now - last_edit[0] < 8:
             return
         last_edit[0] = now
+        elapsed = time.time() - start_time
+        rate = (last_stats.get("pages_done", 0) / elapsed * 60) if elapsed > 0 else 0
         try:
             await status_msg.edit(
                 f"🔍 **در حال گشتن آرشیو…**\n"
@@ -20207,6 +20225,7 @@ async def _extract_run(event):
                 f"👀 پست‌های دیده‌شده: {last_stats.get('posts_seen', 0)}\n"
                 f"🎯 مچ با کیووردها: {last_stats.get('matched_media', 0)}\n"
                 f"📤 ارسال‌شده: {sent_count}\n"
+                f"⏱ {int(elapsed // 60)}:{int(elapsed % 60):02d} گذشته • ⚡ {rate:.0f} صفحه/دقیقه\n"
                 f"⏳ ادامه…",
                 buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
             )
@@ -20219,6 +20238,7 @@ async def _extract_run(event):
             on_progress=on_progress,
             should_stop=lambda: bool(sess.get("stop")),
             max_media=max_media,
+            batch_size=crawl_batch,
         ):
             matched_count += 1
 
