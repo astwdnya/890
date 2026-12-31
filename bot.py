@@ -15,6 +15,7 @@ import json
 import shutil
 import uuid
 import secrets
+import hashlib
 from urllib.parse import quote
 from typing import Optional, Tuple, Dict, Callable
 
@@ -19857,6 +19858,28 @@ async def extract_stop_callback(event):
         pass
 
 
+async def extract_mode_callback(event):
+    """انتخاب حالت ارسال: همزمان (live) یا بعد از اتمام (after)."""
+    data = event.data.decode()  # extract_mode_live / extract_mode_after
+    mode = data.split("_", 2)[2]
+    sess = extract_sessions.get(event.chat_id)
+    if not sess:
+        await event.answer("نشست منقضی شده — دوباره /extract بزن", alert=True)
+        return
+    sess["mode"] = mode
+    sess["stage"] = "running"
+    await event.answer()
+    try:
+        await event.edit(
+            "📤 همزمان که پیدا می‌کنه می‌فرسته" if mode == "live"
+            else "⏳ همه رو جمع می‌کنه و بعد از اتمام تک‌به‌تک می‌فرسته"
+        )
+    except Exception:
+        pass
+    task = asyncio.create_task(_extract_run(event))
+    sess["task"] = task
+
+
 async def extract_handle_text(event) -> bool:
     """دریافت لینک و کیوورد در مراحل /extract — True یعنی مدیریت شد."""
     sess = extract_sessions.get(event.chat_id)
@@ -19903,9 +19926,14 @@ async def extract_handle_text(event) -> bool:
             return True
         sess["limit"] = limit
         sess["limit_label"] = limit_label
-        sess["stage"] = "running"
-        task = asyncio.create_task(_extract_run(event))
-        sess["task"] = task
+        sess["stage"] = "mode"
+        await event.reply(
+            "📬 **حالت ارسال رو انتخاب کن:**",
+            buttons=[
+                [Button.inline("📤 همزمان که پیدا می‌کنه بفرست", "extract_mode_live")],
+                [Button.inline("⏳ بعد از تموم شدن بفرست", "extract_mode_after")],
+            ],
+        )
         return True
 
     return False
@@ -19944,7 +19972,12 @@ async def _extract_download_media(item: dict) -> Optional[str]:
 
 
 async def _extract_run(event):
-    """حلقه‌ی اصلی اکسترکت — کراول، دانلود، ارسال آلبومی + پیشرفت + توقف."""
+    """حلقه‌ی اصلی اکسترکت — کراول، دانلود، ارسال **تک‌به‌تک** + پیشرفت + توقف.
+
+    دو حالت:
+      live  → همزمان که پیدا می‌شه دانلود و ارسال می‌شه
+      after → همه رو اول دانلود می‌کنه، بعد از اتمام کراول تک‌به‌تک می‌فرسته
+    """
     chat_id = event.chat_id
     sess = extract_sessions.get(chat_id)
     if not sess:
@@ -19957,61 +19990,86 @@ async def _extract_run(event):
     kind_label = kind_map.get(sess.get("kind"), "🎯")
     keywords = sess.get("keywords") or _extract_parse_keywords(sess.get("keyword", ""))
     url = sess.get("url", "")
+    mode = sess.get("mode", "live")
     max_media = sess.get("limit") or int(os.environ.get("EXTRACT_MAX_MEDIA", "300"))
     limit_label = sess.get("limit_label") or str(max_media)
-
     kw_show = "` | `".join(keywords[:12]) if keywords else "(بدون کیوورد — همه)"
+
     status_msg = await event.reply(
         f"🚀 **اکسترکت شروع شد**\n"
         f"🌐 {url[:80]}\n"
         f"🔑 کیووردها ({len(keywords)}): {kw_show}\n"
         f"🔢 تعداد: {limit_label} | 🎚 نوع: {kind_label}\n"
+        f"📬 حالت: {'📤 ارسال همزمان' if mode == 'live' else '⏳ ارسال بعد از اتمام'}\n"
         f"⏳ دارم کل آرشیو رو صفحه‌به‌صفحه می‌گردم (از روز اول ساخت سایت)…",
         buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
     )
     sess["stats_msg"] = status_msg
     sess["task_running"] = True
 
-    album = []           # مسیر فایل‌های عکس برای آلبوم بعدی
-    album_caption = ""
     sent_count = 0
     matched_count = 0
     skipped_count = 0
     last_edit = [time.time()]
-    tmp_paths = []
+    pending_files = []   # مسیر فایل‌های دانلود‌شده (حالت after) + کلین‌آپ
+    pending_items = []   # آیتم‌های متناظر برای کپشن
 
-    async def flush_album():
-        nonlocal sent_count, album, album_caption
-        if not album:
-            return
-        try:
-            await event.client.send_file(
-                chat_id, album, album=True, caption=album_caption[:1024],
-                parse_mode="md",
-            )
-            sent_count += len(album)
-        except FloodWaitError as e:
-            await asyncio.sleep(e.seconds + 2)
+    async def _send_one(path: str, item: dict) -> bool:
+        """ارسال تک‌تک — عکس، GIF (انیمیشن) و ویدیو."""
+        caption = (
+            f"🎯 **{item.get('title', '')[:80]}**\n"
+            f"👤 {item.get('author', '')}\n"
+            f"🔗 {item.get('post_url', '')}"
+        )
+        for attempt in (1, 2):
             try:
-                await event.client.send_file(
-                    chat_id, album, album=True, caption=album_caption[:1024],
-                    parse_mode="md",
-                )
-                sent_count += len(album)
-            except Exception:
-                pass
-        except Exception as e:
-            logger.warning(f"[EXTRACT] album send failed: {e}")
-        finally:
-            for p in album:
+                if item["kind"] == "gif":
+                    await event.client.send_file(
+                        chat_id, path,
+                        caption=caption[:1024],
+                        attributes=[DocumentAttributeAnimated()],
+                        force_document=False,
+                    )
+                elif item["kind"] == "video":
+                    await event.client.send_file(
+                        chat_id, path,
+                        caption=caption[:1024],
+                        supports_streaming=True,
+                        force_document=False,
+                    )
+                else:
+                    await event.client.send_file(
+                        chat_id, path,
+                        caption=caption[:1024],
+                        force_document=False,
+                    )
+                return True
+            except FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 2)
+            except Exception as e:
+                logger.debug(f"[EXTRACT] send failed ({item['kind']}): {e}")
+                if attempt == 2:
+                    return False
+        return False
+
+    async def _cleanup(pending_files, tmp_extra=None):
+        for p in (tmp_extra or []):
+            if p and os.path.exists(p):
                 try:
                     os.remove(p)
                 except Exception:
                     pass
-            album = []
-            album_caption = ""
+        for p in pending_files:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    last_stats = {"pages_done": 0, "posts_seen": 0, "matched_media": 0, "page": 0}
 
     async def on_progress(stats):
+        last_stats.update(stats)
         now = time.time()
         if now - last_edit[0] < 8:
             return
@@ -20019,9 +20077,9 @@ async def _extract_run(event):
         try:
             await status_msg.edit(
                 f"🔍 **در حال گشتن آرشیو…**\n"
-                f"📄 صفحه‌ی {stats.get('page', 0)} از آرشیو (بازشده: {stats.get('pages_done', 0)})\n"
-                f"👀 پست‌های دیده‌شده: {stats.get('posts_seen', 0)}\n"
-                f"🎯 مچ با کیوورد: {stats.get('matched_media', 0)}\n"
+                f"📄 صفحه‌ی {last_stats.get('page', 0)} (بررسی‌شده: {last_stats.get('pages_done', 0)})\n"
+                f"👀 پست‌های دیده‌شده: {last_stats.get('posts_seen', 0)}\n"
+                f"🎯 مچ با کیووردها: {last_stats.get('matched_media', 0)}\n"
                 f"📤 ارسال‌شده: {sent_count}\n"
                 f"⏳ ادامه…",
                 buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
@@ -20037,67 +20095,62 @@ async def _extract_run(event):
             max_media=max_media,
         ):
             matched_count += 1
-            path = await _extract_download_media(item)
-            if not path:
-                skipped_count += 1
-                continue
-            tmp_paths.append(path)
-            caption = (
-                f"🎯 **{item.get('title', '')[:80]}**\n"
-                f"👤 {item.get('author', '')}\n"
-                f"🔗 {item.get('post_url', '')}"
-            )
-            if item["kind"] == "gif":
-                # GIF جدا فرستاده می‌شه (آلبوم mixed نش می‌شه)
-                await flush_album()
-                try:
-                    await event.client.send_file(
-                        chat_id, path,
-                        caption=caption[:1024],
-                        attributes=[DocumentAttributeAnimated()],
-                        force_document=False,
-                    )
+
+            if mode == "live":
+                path = await _extract_download_media(item)
+                if not path:
+                    skipped_count += 1
+                    continue
+                ok = await _send_one(path, item)
+                if ok:
                     sent_count += 1
-                except FloodWaitError as e:
-                    await asyncio.sleep(e.seconds + 2)
-                    try:
-                        await event.client.send_file(
-                            chat_id, path,
-                            caption=caption[:1024],
-                            attributes=[DocumentAttributeAnimated()],
-                            force_document=False,
-                        )
-                        sent_count += 1
-                    except Exception:
-                        skipped_count += 1
-                except Exception as e:
-                    logger.debug(f"[EXTRACT] gif send failed: {e}")
+                    await asyncio.sleep(0.8)
+                else:
                     skipped_count += 1
                 try:
                     os.remove(path)
                 except Exception:
                     pass
-                await asyncio.sleep(1.0)
+                sess["sent_count"] = sent_count
             else:
-                # عکس‌ها آلبومی (تا ۱۰ تا با هم)
-                if len(album) >= 10:
-                    await flush_album()
-                    await asyncio.sleep(1.2)
-                if not album:
-                    album_caption = caption
-                album.append(path)
-                if sent_count + len(album) >= max_media:
-                    break
+                # حالت after — همه رو جمع کن، بعداً بفرست
+                path = await _extract_download_media(item)
+                if not path:
+                    skipped_count += 1
+                    continue
+                pending_files.append(path)
+                pending_items.append(item)
 
-            sess["sent_count"] = sent_count
+            # آپدیت پیشرفت بعد از هر آیتم (throttle داخلی on_progress هست)
+            if sess.get("stop"):
+                break
 
-        await flush_album()
-    except asyncio.CancelledError:
-        for p in album:
+        # حالت after — ارسال همه‌ی جمع‌شده‌ها تک‌به‌تک
+        if mode == "after" and pending_files:
             try:
-                os.remove(p)
+                await status_msg.edit(
+                    f"📦 کراول تموم شد — **در حال ارسال {len(pending_files)} مدیا**…",
+                    buttons=[[Button.inline("⏹ توقف ارسال", "extract_stop")]],
+                )
             except Exception:
                 pass
+            for path, item in zip(pending_files, pending_items):
+                if sess.get("stop"):
+                    break
+                ok = await _send_one(path, item)
+                if ok:
+                    sent_count += 1
+                    sess["sent_count"] = sent_count
+                    await asyncio.sleep(0.8)
+                else:
+                    skipped_count += 1
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+    except asyncio.CancelledError:
+        await _cleanup(pending_files)
         raise
     except Exception as e:
         logger.error(f"[EXTRACT] run error: {e}", exc_info=True)
@@ -20106,12 +20159,6 @@ async def _extract_run(event):
         except Exception:
             pass
     finally:
-        for p in tmp_paths:
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
         sess["task_running"] = False
 
     stopped = bool(sess.get("stop"))
@@ -20123,11 +20170,11 @@ async def _extract_run(event):
     try:
         await status_msg.edit(
             f"{summary}\n"
-            f"👀 با کیووردها: {kw_show}\n"
+            f"🔑 کیووردها: {kw_show}\n"
             f"🎯 مچ‌شده: {matched_count}\n"
             f"📤 ارسال‌شده: {sent_count}"
             + (f"\n🚫 خطا/حجیم: {skipped_count}" if skipped_count else "")
-            + (f"\n\n💡 اگه خیلی زیاد بود، کیوورد دقیق‌تر بده یا سقف رو با EXTRACT_MAX_MEDIA ببر بالا." if cap_hit else ""),
+            + ("\n💡 تعداد رو کمتر کن یا کیوورد دقیق‌تر بده." if cap_hit else ""),
             buttons=None,
         )
     except Exception:
@@ -25540,6 +25587,7 @@ async def main():
     client.add_event_handler(extract_cmd, events.NewMessage(pattern=r"^/extract$", incoming=True))
     client.add_event_handler(extract_kind_callback, events.CallbackQuery(pattern=r"^extract_kind_"))
     client.add_event_handler(extract_stop_callback, events.CallbackQuery(pattern=r"^extract_stop$"))
+    client.add_event_handler(extract_mode_callback, events.CallbackQuery(pattern=r"^extract_mode_"))
 
     # ===== Message handlers (order matters - specific before generic) =====
     client.add_event_handler(admin_input_handler, events.NewMessage(incoming=True))
