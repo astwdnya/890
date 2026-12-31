@@ -19923,7 +19923,14 @@ async def extract_handle_text(event) -> bool:
 
     if sess.get("stage") == "limit":
         t = text.strip().lower()
-        if t in UNLIMITED_WORDS:
+        # نامحدود: هر ورژنی از کلمه — نامحدود، بدون محدودیت، بی نهایت، unlimited، همه، 0...
+        is_unlimited = (
+            t in UNLIMITED_WORDS
+            or "نامحدود" in t or "محدودیت" in t
+            or "نهایت" in t or "unlimited" in t
+            or t in ("همه", "all", "0")
+        )
+        if is_unlimited:
             limit = 10000  # عملاً بدون محدودیت — دکمه‌ی توقف همیشه فعاله
             limit_label = "بدون محدودیت"
         elif t.isdigit() and int(t) > 0:
