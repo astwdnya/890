@@ -19986,6 +19986,72 @@ async def _extract_download_media(item: dict) -> Optional[str]:
         return None
 
 
+def _convert_webp_file(path: str):
+    """CPU-bound — webp استاتیک → JPG / متحرک → GIF. خروجی: (new_path, new_kind) یا None.
+
+    توی thread جدا صدا زده می‌شه تا ایونت‌لوپِ تلگرام (پاسخ‌دادن به /extract و دکمه‌ها)
+    موقع تبدیل تعداد زیادی فایل قفل نشه."""
+    from PIL import Image
+    img = Image.open(path)
+    frames = getattr(img, "n_frames", 1)
+    if frames > 1:
+        # متحرک → GIF
+        gif_path = path + "_conv.gif"
+        img.seek(0)
+        durations = []
+        for i in range(frames):
+            img.seek(i)
+            durations.append(img.info.get("duration", 100))
+        img.seek(0)
+        try:
+            img.convert("RGBA").save(
+                gif_path, save_all=True, append_images=[],
+                duration=durations, loop=0,
+            )
+        except Exception:
+            pass
+        # PIL فقط فریم اول رو append نمی‌کنه — با ImageSequence می‌سازیم
+        try:
+            from PIL import ImageSequence
+            frames_imgs = [fr.convert("RGBA") for fr in ImageSequence.Iterator(Image.open(path))]
+            if frames_imgs:
+                frames_imgs[0].save(
+                    gif_path, save_all=True, append_images=frames_imgs[1:],
+                    duration=durations[:len(frames_imgs)], loop=0,
+                )
+        except Exception:
+            pass
+        if os.path.exists(gif_path) and os.path.getsize(gif_path) > 1024:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            return gif_path, "gif"
+        return None
+    jpg_path = path + "_conv.jpg"
+    img.convert("RGB").save(jpg_path, "JPEG", quality=90)
+    if os.path.exists(jpg_path) and os.path.getsize(jpg_path) > 1024:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        return jpg_path, "photo"
+    return None
+
+
+def _convert_bmp_file(path: str):
+    """CPU-bound — BMP → JPG. توی thread جدا صدا زده می‌شه."""
+    from PIL import Image
+    img = Image.open(path).convert("RGB")
+    jpg_path = path + "_conv.jpg"
+    img.save(jpg_path, "JPEG", quality=90)
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+    return jpg_path, "photo"
+
+
 async def _normalize_extract_media(path: str, kind: str):
     """تبدیل فرمت‌های خاص به فرمت استاندارد تلگرامی (تا هیچ‌وقت فایل فرستاده نشه):
 
@@ -20000,64 +20066,24 @@ async def _normalize_extract_media(path: str, kind: str):
         low = (path or "").lower()
         ext = os.path.splitext(low)[1]
 
-        # ── WEBP: استاتیک → JPG | متحرک → GIF ──
+        # ── WEBP: استاتیک → JPG | متحرک → GIF (در thread جدا — CPU-bound) ──
         if ext == ".webp":
-            from PIL import Image
-            img = Image.open(path)
-            frames = getattr(img, "n_frames", 1)
-            if frames > 1:
-                # متحرک → GIF
-                gif_path = path + "_conv.gif"
-                img.seek(0)
-                durations = []
-                for i in range(frames):
-                    img.seek(i)
-                    durations.append(img.info.get("duration", 100))
-                img.seek(0)
-                img.convert("RGBA").save(
-                    gif_path, save_all=True, append_images=[],
-                    duration=durations, loop=0,
-                )
-                # PIL فقط فریم اول رو append نمی‌کنه — با ImageSequence می‌سازیم
-                try:
-                    from PIL import ImageSequence
-                    frames_imgs = [fr.convert("RGBA") for fr in ImageSequence.Iterator(Image.open(path))]
-                    if frames_imgs:
-                        frames_imgs[0].save(
-                            gif_path, save_all=True, append_images=frames_imgs[1:],
-                            duration=durations[:len(frames_imgs)], loop=0,
-                        )
-                except Exception:
-                    pass
-                if os.path.exists(gif_path) and os.path.getsize(gif_path) > 1024:
-                    try:
-                        os.remove(path)
-                    except Exception:
-                        pass
-                    return gif_path, "gif"
-                return path, kind
-            else:
-                jpg_path = path + "_conv.jpg"
-                img.convert("RGB").save(jpg_path, "JPEG", quality=90)
-                if os.path.exists(jpg_path) and os.path.getsize(jpg_path) > 1024:
-                    try:
-                        os.remove(path)
-                    except Exception:
-                        pass
-                    return jpg_path, "photo"
-                return path, kind
-
-        # ── BMP → JPG ──
-        if ext == ".bmp":
-            from PIL import Image
-            img = Image.open(path).convert("RGB")
-            jpg_path = path + "_conv.jpg"
-            img.save(jpg_path, "JPEG", quality=90)
             try:
-                os.remove(path)
-            except Exception:
-                pass
-            return jpg_path, "photo"
+                res = await asyncio.to_thread(_convert_webp_file, path)
+            except Exception as e:
+                logger.debug(f"[EXTRACT] webp convert failed: {e}")
+                res = None
+            if res:
+                return res
+            return path, kind
+
+        # ── BMP → JPG (در thread جدا) ──
+        if ext == ".bmp":
+            try:
+                return await asyncio.to_thread(_convert_bmp_file, path)
+            except Exception as e:
+                logger.debug(f"[EXTRACT] bmp convert failed: {e}")
+                return path, kind
 
         # ── GIF → MP4 (انیمیشن واقعی تلگرامی) ──
         if ext == ".gif" and kind == "gif":
@@ -20164,40 +20190,71 @@ async def _extract_run(event):
     pending_items = []   # آیتم‌های متناظر برای کپشن
 
     async def _send_one(path: str, item: dict) -> bool:
-        """ارسال تک‌تک — عکس، GIF (انیمیشن) و ویدیو."""
+        """ارسال تک‌تک — عکس، GIF (انیمیشن) و ویدیو.
+
+        • سقف زمانی برای هر ارسال (send_file خودش timeout نداره — بدون این، یه آپلود
+          معلق می‌تونه کل تسک رو تا ابد نگه داره و اکسترکت «گیر کرده» به نظر بیاد)
+        • FloodWait تلگرام: تا ۳ بار با اطلاع‌رسانی توی پیام وضعیت صبر می‌کنه، بعد رد می‌شه"""
         caption = (
             f"🎯 **{item.get('title', '')[:80]}**\n"
             f"👤 {item.get('author', '')}\n"
             f"🔗 {item.get('post_url', '')}"
         )
-        for attempt in (1, 2):
+        send_timeout = int(os.environ.get("EXTRACT_SEND_TIMEOUT", "300"))
+        max_send_attempts = 3
+        for attempt in range(1, max_send_attempts + 1):
             try:
                 if item["kind"] == "gif":
-                    await event.client.send_file(
-                        chat_id, path,
-                        caption=caption[:1024],
-                        attributes=[DocumentAttributeAnimated()],
-                        force_document=False,
+                    await asyncio.wait_for(
+                        event.client.send_file(
+                            chat_id, path,
+                            caption=caption[:1024],
+                            attributes=[DocumentAttributeAnimated()],
+                            force_document=False,
+                        ),
+                        timeout=send_timeout,
                     )
                 elif item["kind"] == "video":
-                    await event.client.send_file(
-                        chat_id, path,
-                        caption=caption[:1024],
-                        supports_streaming=True,
-                        force_document=False,
+                    await asyncio.wait_for(
+                        event.client.send_file(
+                            chat_id, path,
+                            caption=caption[:1024],
+                            supports_streaming=True,
+                            force_document=False,
+                        ),
+                        timeout=send_timeout,
                     )
                 else:
-                    await event.client.send_file(
-                        chat_id, path,
-                        caption=caption[:1024],
-                        force_document=False,
+                    await asyncio.wait_for(
+                        event.client.send_file(
+                            chat_id, path,
+                            caption=caption[:1024],
+                            force_document=False,
+                        ),
+                        timeout=send_timeout,
                     )
                 return True
             except FloodWaitError as e:
-                await asyncio.sleep(e.seconds + 2)
+                wait_s = int(getattr(e, "seconds", 30)) + 2
+                logger.warning("[EXTRACT] FloodWait %ss (attempt %s/%s)", wait_s, attempt, max_send_attempts)
+                try:
+                    await status_msg.edit(
+                        f"⏳ تلگرام سقف ارسال زد (flood) — **{wait_s}s** صبر می‌کنم…\n"
+                        f"📤 ارسال‌شده تا الان: {sent_count}",
+                        buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
+                    )
+                except Exception:
+                    pass
+                await asyncio.sleep(min(wait_s, 900))
+                if attempt == max_send_attempts:
+                    return False
+            except asyncio.TimeoutError:
+                logger.warning("[EXTRACT] send timed out after %ss (attempt %s/%s)", send_timeout, attempt, max_send_attempts)
+                if attempt == max_send_attempts:
+                    return False
             except Exception as e:
                 logger.debug(f"[EXTRACT] send failed ({item['kind']}): {e}")
-                if attempt == 2:
+                if attempt == max_send_attempts:
                     return False
         return False
 
@@ -20217,6 +20274,29 @@ async def _extract_run(event):
 
     last_stats = {"pages_done": 0, "posts_seen": 0, "matched_media": 0, "page": 0}
 
+    async def _live_heartbeat(state: str = "", force: bool = False):
+        """پالس وضعیت داخل حلقه‌ی دانلود/ارسال — کراولر lazy ــه؛ وقتی نتایج زیاده،
+        پردازشِ هر آیتم (دانلود/تبدیل/ارسال) بین دو batch اتفاق می‌افته و on_progress
+        دیگه صدا زده نمی‌شه؛ نتیجه: پیام وضعیت ساعت‌ها «در حال گشتن» می‌موند و انگار
+        گیر کرده. این هر ~۱۰ ثانیه وضعیت واقعی رو نشون می‌ده."""
+        now = time.time()
+        if not force and now - last_edit[0] < 10:
+            return
+        last_edit[0] = now
+        elapsed = now - start_time
+        try:
+            await status_msg.edit(
+                f"{state or '📤 در حال دانلود و ارسال…'}\n"
+                f"🎯 مچ‌شده: {matched_count}\n"
+                f"📤 ارسال‌شده: {sent_count}\n"
+                f"🚫 ردشده (خطا/حجیم): {skipped_count}\n"
+                f"⏱ {int(elapsed // 60)}:{int(elapsed % 60):02d} گذشته\n"
+                f"⏳ ادامه…",
+                buttons=[[Button.inline("⏹ توقف اکسترکت", "extract_stop")]],
+            )
+        except Exception:
+            pass
+
     async def on_progress(stats):
         last_stats.update(stats)
         now = time.time()
@@ -20225,12 +20305,18 @@ async def _extract_run(event):
         last_edit[0] = now
         elapsed = time.time() - start_time
         rate = (last_stats.get("pages_done", 0) / elapsed * 60) if elapsed > 0 else 0
+        failed_line = (
+            f"🚫 صفحه‌های خطادار: {last_stats.get('failed_pages', 0)}\n"
+            if last_stats.get("failed_pages")
+            else ""
+        )
         try:
             await status_msg.edit(
                 f"🔍 **در حال گشتن آرشیو…**\n"
                 f"📄 صفحه‌ی {last_stats.get('page', 0)} (بررسی‌شده: {last_stats.get('pages_done', 0)})\n"
                 f"👀 پست‌های دیده‌شده: {last_stats.get('posts_seen', 0)}\n"
                 f"🎯 مچ با کیووردها: {last_stats.get('matched_media', 0)}\n"
+                f"{failed_line}"
                 f"📤 ارسال‌شده: {sent_count}\n"
                 f"⏱ {int(elapsed // 60)}:{int(elapsed % 60):02d} گذشته • ⚡ {rate:.0f} صفحه/دقیقه\n"
                 f"⏳ ادامه…",
@@ -20250,6 +20336,7 @@ async def _extract_run(event):
             matched_count += 1
 
             if mode == "live":
+                await _live_heartbeat()
                 path = await _extract_download_media(item)
                 if not path:
                     skipped_count += 1
@@ -20298,6 +20385,7 @@ async def _extract_run(event):
             for path, item in zip(pending_files, pending_items):
                 if sess.get("stop"):
                     break
+                await _live_heartbeat(state=f"📦 در حال ارسال جمع‌شده‌ها ({sent_count}/{len(pending_files)})…")
                 ok = await _send_one(path, item)
                 if ok:
                     sent_count += 1
@@ -20340,6 +20428,8 @@ async def _extract_run(event):
         )
     except Exception:
         pass
+    # پاکسازی نشست — تا سشنِ باقی‌مانده (stage=running) جلوی /extract بعدی رو نگیره
+    extract_sessions.pop(chat_id, None)
 
 
 # ====================== YT-DLP GENERIC HANDLER ======================
@@ -25745,7 +25835,7 @@ async def main():
     # AI command
     client.add_event_handler(ai_command, events.NewMessage(pattern=r"^/ai(\s|$)", incoming=True))
     # 🆕 Extractor (/extract — کراول عمیق آرشیو سایت‌ها)
-    client.add_event_handler(extract_cmd, events.NewMessage(pattern=r"^/extract$", incoming=True))
+    client.add_event_handler(extract_cmd, events.NewMessage(pattern=r"^/extract($|\s|@)", incoming=True))
     client.add_event_handler(extract_kind_callback, events.CallbackQuery(pattern=r"^extract_kind_"))
     client.add_event_handler(extract_stop_callback, events.CallbackQuery(pattern=r"^extract_stop$"))
     client.add_event_handler(extract_mode_callback, events.CallbackQuery(pattern=r"^extract_mode_"))

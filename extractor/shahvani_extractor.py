@@ -24,6 +24,7 @@ extractor/shahvani_extractor.py
 
 import asyncio
 import logging
+import os
 import re
 from typing import AsyncGenerator, Callable, Optional
 from urllib.parse import urljoin
@@ -42,6 +43,16 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
+
+# ── گاردهای ایمنی کراول (علیه حلقه‌ی بی‌نهایت) ──
+# اگه سایت شروع کنه به بلاک/محدودکردن (403/429) یا fragment همیشه hasMore=true برگردونه،
+# حلقه‌ی قبلی تا ابد می‌چرخید: نه آیتمی می‌داد، نه تموم می‌شد → اکسترکت «گیر کرده» و
+# task_running برای همیشه True می‌موند و /extract بعدی جواب نمی‌داد.
+try:
+    MAX_PAGES = int(os.environ.get("SHAHVANI_MAX_PAGES", "7000"))
+    MAX_DEAD_BATCHES = int(os.environ.get("SHAHVANI_MAX_DEAD_BATCHES", "3"))
+except ValueError:
+    MAX_PAGES, MAX_DEAD_BATCHES = 7000, 3
 
 _BLOCK_RE = re.compile(r'<div data-photo-id="(\d+)">(.*?)(?=<div data-photo-id="|\Z)', re.S)
 _TITLE_RE = re.compile(r'<a href="(/photo/[^"]+)"[^>]*>([^<]+)</a>')
@@ -141,6 +152,9 @@ async def extract_shahvani(
     کراول کامل آرشیو از ~۱۰۰ دقیقه به ~۱۰-۱۵ دقیقه می‌رسه."""
     kws = parse_keywords(keyword) if isinstance(keyword, str) else [k.lower() for k in (keyword or [])]
     seen_urls: set = set()
+    seen_photo_ids: set = set()
+    failed_pages = 0
+    dead_batches = 0
     matched_media = 0
     pages_done = 0
     posts_seen = 0
@@ -155,6 +169,9 @@ async def extract_shahvani(
             if matched_media >= max_media:
                 logger.info("[Shahvani] max_media reached (%s)", max_media)
                 return
+            if page > MAX_PAGES:
+                logger.warning("[Shahvani] MAX_PAGES=%s reached — stopping crawl", MAX_PAGES)
+                return
 
             # ── دسته‌ی موازی از صفحات ──
             batch_pages = list(range(page, page + batch_size))
@@ -164,11 +181,15 @@ async def extract_shahvani(
             )
 
             archive_end = False
+            batch_failed = 0
+            batch_new_posts = 0
             for p_idx, frag in zip(batch_pages, results):
                 if should_stop and should_stop():
                     return
                 if isinstance(frag, BaseException) or frag is None:
                     logger.warning("[Shahvani] fragment page=%s failed — skipping", p_idx)
+                    batch_failed += 1
+                    failed_pages += 1
                     continue
                 html, has_more, next_page = frag
                 blocks = _parse_blocks(html)
@@ -179,6 +200,8 @@ async def extract_shahvani(
                         archive_end = True
                     continue
 
+                batch_new_posts += sum(1 for b in blocks if b["photo_id"] not in seen_photo_ids)
+                seen_photo_ids.update(b["photo_id"] for b in blocks)
                 posts_seen += len(blocks)
                 for item in blocks:
                     if should_stop and should_stop():
@@ -209,6 +232,20 @@ async def extract_shahvani(
                 if not has_more or not next_page:
                     archive_end = True
 
+            # ── گارد حلقه‌ی بی‌نهایت ──
+            # کل دسته شکست خورده باشه (سایت بلاک/محدود کرده) یا هیچ پست جدیدی نیاورده باشه
+            # (wrap-around)، «دسته‌ی مرده» حساب می‌شه؛ چند دسته‌ی پشت‌سرهمِ مرده = قطع کراول.
+            if not archive_end and (batch_failed == len(batch_pages) or batch_new_posts == 0):
+                dead_batches += 1
+                if dead_batches >= MAX_DEAD_BATCHES:
+                    logger.warning(
+                        "[Shahvani] %s dead batches in a row (failed=%s, new_posts=0) — aborting crawl at page %s",
+                        dead_batches, batch_failed, page,
+                    )
+                    archive_end = True
+            else:
+                dead_batches = 0
+
             pages_in_batch = len(batch_pages)
             if on_progress:
                 try:
@@ -218,6 +255,7 @@ async def extract_shahvani(
                             "pages_done": pages_done,
                             "posts_seen": posts_seen,
                             "matched_media": matched_media,
+                            "failed_pages": failed_pages,
                             "has_more": not archive_end,
                         }
                     )

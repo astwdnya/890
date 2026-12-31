@@ -51,6 +51,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # کپی کد ربات — همه‌ی ماژول‌های روت (yt_intermediary.py و بقیه)
 # با *.py بیلد در برابر اضافه/حذف شدن فایل‌ها نمی‌شکنه
 COPY *.py .
+COPY extractor/ extractor/
 COPY otherwebsiteshandler/ otherwebsiteshandler/
 COPY searcher/ searcher/
 
