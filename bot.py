@@ -19971,6 +19971,132 @@ async def _extract_download_media(item: dict) -> Optional[str]:
         return None
 
 
+async def _normalize_extract_media(path: str, kind: str):
+    """تبدیل فرمت‌های خاص به فرمت استاندارد تلگرامی (تا هیچ‌وقت فایل فرستاده نشه):
+
+      • webp استاتیک → JPG عکس معمولی
+      • webp متحرک (animated) → GIF
+      • GIF → MP4 با ffmpeg (انیمیشن واقعی تلگرامی — سریع و کم‌حجم)
+      • webm/mov/mkv/avi → MP4 (H.264/aac)
+      • بقیه (jpg/png) همون‌طور عکس ارسال می‌شن
+
+    Returns: (new_path, new_kind) — kind ممکنه از photo به gif عوض بشه."""
+    try:
+        low = (path or "").lower()
+        ext = os.path.splitext(low)[1]
+
+        # ── WEBP: استاتیک → JPG | متحرک → GIF ──
+        if ext == ".webp":
+            from PIL import Image
+            img = Image.open(path)
+            frames = getattr(img, "n_frames", 1)
+            if frames > 1:
+                # متحرک → GIF
+                gif_path = path + "_conv.gif"
+                img.seek(0)
+                durations = []
+                for i in range(frames):
+                    img.seek(i)
+                    durations.append(img.info.get("duration", 100))
+                img.seek(0)
+                img.convert("RGBA").save(
+                    gif_path, save_all=True, append_images=[],
+                    duration=durations, loop=0,
+                )
+                # PIL فقط فریم اول رو append نمی‌کنه — با ImageSequence می‌سازیم
+                try:
+                    from PIL import ImageSequence
+                    frames_imgs = [fr.convert("RGBA") for fr in ImageSequence.Iterator(Image.open(path))]
+                    if frames_imgs:
+                        frames_imgs[0].save(
+                            gif_path, save_all=True, append_images=frames_imgs[1:],
+                            duration=durations[:len(frames_imgs)], loop=0,
+                        )
+                except Exception:
+                    pass
+                if os.path.exists(gif_path) and os.path.getsize(gif_path) > 1024:
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+                    return gif_path, "gif"
+                return path, kind
+            else:
+                jpg_path = path + "_conv.jpg"
+                img.convert("RGB").save(jpg_path, "JPEG", quality=90)
+                if os.path.exists(jpg_path) and os.path.getsize(jpg_path) > 1024:
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+                    return jpg_path, "photo"
+                return path, kind
+
+        # ── BMP → JPG ──
+        if ext == ".bmp":
+            from PIL import Image
+            img = Image.open(path).convert("RGB")
+            jpg_path = path + "_conv.jpg"
+            img.save(jpg_path, "JPEG", quality=90)
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            return jpg_path, "photo"
+
+        # ── GIF → MP4 (انیمیشن واقعی تلگرامی) ──
+        if ext == ".gif" and kind == "gif":
+            mp4_path = path + "_conv.mp4"
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-loglevel", "error", "-i", path,
+                "-movflags", "faststart", "-pix_fmt", "yuv420p",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-an", mp4_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=120)
+            except Exception:
+                proc.kill()
+            if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 2048:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                return mp4_path, "gif"  # هنوز gif حساب می‌شه — با DocumentAttributeAnimated ارسال می‌شه
+            return path, kind
+
+        # ── ویدیوهای غیر mp4 → MP4 ──
+        if ext in (".webm", ".mov", ".mkv", ".avi", ".m4v") and kind == "video":
+            mp4_path = path + "_conv.mp4"
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-loglevel", "error", "-i", path,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "faststart", "-pix_fmt", "yuv420p",
+                mp4_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=600)
+            except Exception:
+                proc.kill()
+            if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 2048:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                return mp4_path, "video"
+            return path, kind
+
+        return path, kind
+    except Exception as e:
+        logger.debug(f"[EXTRACT] normalize failed: {e}")
+        return path, kind
+
+
 async def _extract_run(event):
     """حلقه‌ی اصلی اکسترکت — کراول، دانلود، ارسال **تک‌به‌تک** + پیشرفت + توقف.
 
@@ -20101,6 +20227,11 @@ async def _extract_run(event):
                 if not path:
                     skipped_count += 1
                     continue
+                conv_extra = []
+                path, new_kind = await _normalize_extract_media(path, item["kind"])
+                if new_kind != item["kind"]:
+                    item = {**item, "kind": new_kind}
+                conv_extra.append(path)
                 ok = await _send_one(path, item)
                 if ok:
                     sent_count += 1
@@ -20113,11 +20244,14 @@ async def _extract_run(event):
                     pass
                 sess["sent_count"] = sent_count
             else:
-                # حالت after — همه رو جمع کن، بعداً بفرست
+                # حالت after — همه رو جمع کن (با نرمال‌سازی فرمت)، بعداً بفرست
                 path = await _extract_download_media(item)
                 if not path:
                     skipped_count += 1
                     continue
+                path, new_kind = await _normalize_extract_media(path, item["kind"])
+                if new_kind != item["kind"]:
+                    item = {**item, "kind": new_kind}
                 pending_files.append(path)
                 pending_items.append(item)
 
